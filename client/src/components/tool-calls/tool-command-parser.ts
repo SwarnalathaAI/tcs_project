@@ -1,0 +1,582 @@
+/**
+ * Command parsing utilities for tool execution display.
+ * Extracts and formats commands from tool inputs for user-friendly display.
+ * Extensible for future Pulumi support.
+ */
+
+// Helper: Provider-to-CLI mapping
+const getProviderCli = (provider: string): string => {
+  if (provider === 'gcp') return 'gcloud'
+  if (provider === 'aws') return 'aws'
+  if (provider === 'azure') return 'az'
+  if (provider === 'flyio') return 'fly'
+  return ''
+}
+
+// Helper: Check if command already has recognized CLI prefix
+const RECOGNIZED_CLI_REGEX = /^(gcloud|kubectl|gsutil|bq|aws|az|fly|flyctl)\b/i
+
+export function extractIacAction(toolInput?: string, fallback?: string): string | undefined {
+  if (!toolInput) return fallback
+  try {
+    const parsed = JSON.parse(toolInput.replace(/'/g, '"'))
+    const action = parsed?.kwargs?.action ?? parsed?.action
+    if (typeof action === 'string') {
+      return action
+    }
+  } catch (error) {
+    // Ignore parse errors and fall back to regex/detected value
+  }
+
+  const regexMatch = toolInput.match(/"action"\s*:\s*"([^"\\]+)"/)
+  if (regexMatch?.[1]) {
+    return regexMatch[1]
+  }
+
+  const singleQuoteMatch = toolInput.match(/'action'\s*:\s*'([^'\\]+)'/)
+  if (singleQuoteMatch?.[1]) {
+    return singleQuoteMatch[1]
+  }
+
+  return fallback
+}
+
+interface ParsedCloudExecCommand {
+  command: string
+  phase: 'input' | 'output'
+}
+
+export function parseCloudExecCommand(
+  toolInput: string | undefined,
+  toolOutput: any,
+  defaultCommand: string
+): ParsedCloudExecCommand {
+  // Always extract from input when present so we have a fallback if the output
+  // is missing, partial, or truncated (sub-agent citations carry truncated
+  // output_excerpts that can't be JSON-parsed).
+  let inputCommand: string | undefined
+  if (toolInput) {
+    try {
+      const inputStr = typeof toolInput === 'string' ? toolInput : JSON.stringify(toolInput)
+      const parsed = JSON.parse(inputStr.replaceAll("'", '"'))
+      const raw = parsed.command || parsed.kwargs?.command
+      if (raw && typeof raw === 'string') {
+        const provider = parsed.provider || parsed.kwargs?.provider
+        if (provider) {
+          const providerCli = getProviderCli(provider)
+          inputCommand = RECOGNIZED_CLI_REGEX.test(raw.trim())
+            ? raw
+            : providerCli ? `${providerCli} ${raw}` : raw
+        } else {
+          inputCommand = raw
+        }
+      }
+    } catch (error) {
+      console.warn('[parseCloudExecCommand] input parse failed:', {
+        input_preview: typeof toolInput === 'string' ? toolInput.substring(0, 100) : '[object]',
+        error: error instanceof Error ? error.message : String(error)
+      })
+    }
+  }
+
+  // Output's final_command shows shell substitutions resolved — prefer it when available.
+  if (toolOutput) {
+    try {
+      const outputStr = typeof toolOutput === 'string' ? toolOutput : JSON.stringify(toolOutput)
+      const parsed = JSON.parse(outputStr)
+      if (parsed.final_command && typeof parsed.final_command === 'string') {
+        return { command: parsed.final_command, phase: 'output' }
+      }
+    } catch (error) {
+      console.warn('[parseCloudExecCommand] output parse failed:', {
+        output_preview: typeof toolOutput === 'string' ? toolOutput.substring(0, 100) : '[object]',
+        error: error instanceof Error ? error.message : String(error)
+      })
+    }
+  }
+
+  return { command: inputCommand ?? defaultCommand, phase: 'input' }
+}
+
+export function parseGitHubToolCommand(toolName: string, toolInput: string): string {
+  try {
+    // Replace single quotes with double quotes to handle Python's str() output
+    const parsableCommand = toolInput.replace(/'/g, '"')
+    const parsed = JSON.parse(parsableCommand)
+    const args = parsed?.kwargs || parsed || {}
+
+    const githubTool = toolName.replace("mcp_", "")
+
+    switch(githubTool) {
+      case "create_or_update_file":
+        return `GitHub: Update ${args.path || "file"} in ${args.owner || ""}/${args.repo || ""}`
+      case "search_repositories":
+        return `GitHub: Search repos "${args.query || ""}"`
+      case "list_repositories":
+        return `GitHub: List repositories${args.type ? ` (${args.type})` : ""}`
+      case "create_repository":
+        return `GitHub: Create repo "${args.name || ""}"${args.private ? " (private)" : ""}`
+      case "get_file_contents":
+        return `GitHub: Get ${args.path || "file"} from ${args.owner || ""}/${args.repo || ""}`
+      case "push_files":
+        return `GitHub: Push files to ${args.owner || ""}/${args.repo || ""} (${args.branch || "main"})`
+      case "create_issue":
+        return `GitHub: Create issue in ${args.owner || ""}/${args.repo || ""}: "${args.title || ""}"`
+      case "create_pull_request":
+        return `GitHub: Create PR in ${args.owner || ""}/${args.repo || ""}: ${args.head || ""} → ${args.base || ""}`
+      case "fork_repository":
+        return `GitHub: Fork ${args.owner || ""}/${args.repo || ""}`
+      case "create_branch":
+        return `GitHub: Create branch "${args.branch || ""}" in ${args.owner || ""}/${args.repo || ""}`
+      case "list_commits":
+        return `GitHub: List commits in ${args.owner || ""}/${args.repo || ""}`
+      case "list_issues":
+        return `GitHub: List issues in ${args.owner || ""}/${args.repo || ""}`
+      case "update_issue":
+        return `GitHub: Update issue #${args.issue_number || ""} in ${args.owner || ""}/${args.repo || ""}`
+      case "add_issue_comment":
+        return `GitHub: Comment on issue #${args.issue_number || ""} in ${args.owner || ""}/${args.repo || ""}`
+      case "search_code":
+        return `GitHub: Search code "${args.q || args.query || ""}"`
+      case "search_issues":
+        return `GitHub: Search issues "${args.q || args.query || ""}"`
+      case "search_users":
+        return `GitHub: Search users "${args.q || args.query || ""}"`
+      case "get_issue":
+        return `GitHub: Get issue #${args.issue_number || ""} from ${args.owner || ""}/${args.repo || ""}`
+      case "get_pull_request":
+        return `GitHub: Get PR #${args.pull_number || ""} from ${args.owner || ""}/${args.repo || ""}`
+      case "list_pull_requests":
+        return `GitHub: List PRs in ${args.owner || ""}/${args.repo || ""}${args.state ? ` (${args.state})` : ""}`
+      case "create_pull_request_review":
+        return `GitHub: Review PR #${args.pull_number || ""} in ${args.owner || ""}/${args.repo || ""}`
+      case "merge_pull_request":
+        return `GitHub: Merge PR #${args.pull_number || ""} in ${args.owner || ""}/${args.repo || ""}`
+      case "get_pull_request_files":
+        return `GitHub: Get files from PR #${args.pull_number || ""} in ${args.owner || ""}/${args.repo || ""}`
+      case "get_pull_request_status":
+        return `GitHub: Get status of PR #${args.pull_number || ""} in ${args.owner || ""}/${args.repo || ""}`
+      case "update_pull_request_branch":
+        return `GitHub: Update PR #${args.pull_number || ""} branch in ${args.owner || ""}/${args.repo || ""}`
+      case "get_pull_request_comments":
+        return `GitHub: Get comments from PR #${args.pull_number || ""} in ${args.owner || ""}/${args.repo || ""}`
+      case "get_pull_request_reviews":
+        return `GitHub: Get reviews from PR #${args.pull_number || ""} in ${args.owner || ""}/${args.repo || ""}`
+      // Context7 MCP tools
+      case "context7_get_library_docs":
+        return `Context7: get-library-docs ${args.topic ? `"${args.topic}"` : args.context7CompatibleLibraryID || ""}`
+      default:
+        return `GitHub: ${githubTool.replace(/_/g, " ")}`
+    }
+  } catch (error) {
+    const cleanName = toolName.replace("mcp_", "")
+    return `GitHub: ${cleanName.replace(/_/g, " ")}`
+  }
+}
+
+export function parseIacToolCommand(
+  toolName: string,
+  toolInput: string,
+  iacAction: string | undefined
+): string {
+  try {
+    const parsableCommand = toolInput.replace(/'/g, '"')
+    const parsed = JSON.parse(parsableCommand)
+
+    if (iacAction === 'write' && parsed && parsed.kwargs && parsed.kwargs.path) {
+      const filename = parsed.kwargs.path.split('/').pop() || parsed.kwargs.path
+      return filename
+    } else if (iacAction === 'plan') {
+      return "Terraform plan"
+    } else if (iacAction === 'apply') {
+      return "Terraform apply"
+    }
+  } catch (error) {
+    // Keep existing command on parse failure
+  }
+
+  // Fallback based on action
+  if (iacAction === 'plan') return "Terraform plan"
+  if (iacAction === 'apply') return "Terraform apply"
+  if (iacAction === 'write') return "Terraform write"
+  
+  return toolName.replace(/_/g, " ")
+}
+
+export function parseWebSearchCommand(toolInput: string): string {
+  try {
+    const parsed = JSON.parse(toolInput)
+    const query = parsed?.kwargs?.query || parsed?.query
+    if (query) {
+      return `Search: ${query.length > 50 ? query.substring(0, 50) + '...' : query}`
+    }
+  } catch {
+    // Ignore parse error
+  }
+  return "web search"
+}
+
+export function parseAwsMcpCommand(toolInput: string): string {
+  try {
+    const parsableCommand = toolInput.replace(/'/g, '"')
+    const parsed = JSON.parse(parsableCommand)
+
+    if (parsed && parsed.kwargs && parsed.kwargs.command) {
+      return parsed.kwargs.command
+    } else if (parsed && parsed.command) {
+      return parsed.command
+    }
+  } catch (error) {
+    // Keep existing command on parse failure
+  }
+  return "AWS command"
+}
+
+export function parseAwsSuggestCommand(toolInput: string): string {
+  try {
+    const parsableCommand = toolInput.replace(/'/g, '"')
+    const parsed = JSON.parse(parsableCommand)
+
+    if (parsed && parsed.kwargs && parsed.kwargs.query) {
+      return `"${parsed.kwargs.query}"`
+    } else if (parsed && parsed.query) {
+      return `"${parsed.query}"`
+    }
+  } catch (error) {
+    // Keep existing command on parse failure
+  }
+  return "Suggest AWS commands"
+}
+
+export function parseCorootCommand(toolName: string, toolInput: string): string {
+  const args = (() => {
+    try {
+      const parsed = JSON.parse(toolInput)
+      return parsed?.kwargs || parsed || {}
+    } catch {
+      try {
+        const parsable = toolInput.replace(/'/g, '"')
+        const parsed = JSON.parse(parsable)
+        return parsed?.kwargs || parsed || {}
+      } catch {
+        return {}
+      }
+    }
+  })()
+
+  const hours = args.lookback_hours != null ? String(args.lookback_hours) : ""
+  const window = hours ? ` (${hours}h)` : ""
+
+  const str = (v: unknown): string =>
+    v != null && typeof v !== "object" ? String(v) : ""
+
+  switch (toolName) {
+    case "coroot_query_metrics": {
+      const q = str(args.promql) || str(args.query)
+      const truncated = q.length > 60 ? q.substring(0, 57) + "..." : q
+      return `Coroot: Query ${truncated ? `\`${truncated}\`` : "metrics"}${window}`
+    }
+    case "coroot_get_app_detail": {
+      const appId = str(args.app_id)
+      const short = appId.split(":").pop() || appId
+      return `Coroot: App detail${short ? ` — ${short}` : ""}${window}`
+    }
+    case "coroot_get_app_logs": {
+      const appId = str(args.app_id)
+      const short = appId.split(":").pop() || appId
+      const sev = args.severity ? ` ${str(args.severity)}` : ""
+      return `Coroot: App logs${short ? ` — ${short}` : ""}${sev}${window}`
+    }
+    case "coroot_get_overview_logs": {
+      const sev = args.severity ? ` ${str(args.severity)}` : ""
+      const filter = args.message_filter ? ` "${str(args.message_filter)}"` : ""
+      const k8s = args.kubernetes_only ? " +k8s-events" : ""
+      return `Coroot: Overview logs${sev}${filter}${k8s}${window}`
+    }
+    case "coroot_get_incidents":
+      return `Coroot: Incidents${window}`
+    case "coroot_get_incident_detail":
+      return `Coroot: Incident detail — ${str(args.incident_key) || "?"}`
+    case "coroot_get_applications":
+      return `Coroot: List applications${window}`
+    case "coroot_get_service_map":
+      return `Coroot: Service map${window}`
+    case "coroot_get_traces": {
+      const svc = args.service_name ? ` — ${str(args.service_name)}` : ""
+      const err = args.status_error ? " (errors)" : ""
+      const tid = str(args.trace_id)
+      const tidLabel = tid ? ` trace:${tid.substring(0, 8)}` : ""
+      return `Coroot: Traces${svc}${err}${tidLabel}${window}`
+    }
+    case "coroot_get_deployments":
+      return `Coroot: Deployments${window}`
+    case "coroot_get_nodes":
+      return `Coroot: Nodes${window}`
+    case "coroot_get_node_detail":
+      return `Coroot: Node — ${str(args.node_name) || "?"}${window}`
+    case "coroot_get_costs":
+      return `Coroot: Cost breakdown${window}`
+    case "coroot_get_risks":
+      return `Coroot: Risks${window}`
+    default: {
+      const clean = toolName.replace("coroot_", "").replace(/_/g, " ")
+      return `Coroot: ${clean}${window}`
+    }
+  }
+}
+
+export function parseGitHubRcaCommand(toolInput: string): string {
+  try {
+    const parsableCommand = toolInput.replace(/'/g, '"')
+    const parsed = JSON.parse(parsableCommand)
+    const args = parsed?.kwargs || parsed || {}
+    const action = args.action || "investigate"
+    const repo = args.repo || ""
+
+    switch(action) {
+      case "deployment_check":
+        return `GitHub: Check deployments${repo ? ` in ${repo}` : ""}`
+      case "commits":
+        return `GitHub: List recent commits${repo ? ` in ${repo}` : ""}`
+      case "diff":
+        const sha = args.commit_sha ? ` (${args.commit_sha.substring(0, 7)})` : ""
+        return `GitHub: Get commit diff${sha}${repo ? ` in ${repo}` : ""}`
+      case "pull_requests":
+        return `GitHub: List merged PRs${repo ? ` in ${repo}` : ""}`
+      default:
+        return `GitHub: ${action.replace(/_/g, " ")}`
+    }
+  } catch (error) {
+    return "GitHub: investigate"
+  }
+}
+
+export function parseGitLabToolCommand(toolInput: string): string {
+  try {
+    const parsableCommand = toolInput.replace(/'/g, '"')
+    const parsed = JSON.parse(parsableCommand)
+    const args = parsed?.kwargs || parsed || {}
+    const action = args.action || "investigate"
+    const repo = args.repo || ""
+
+    switch(action) {
+      case "list_projects":
+        return "GitLab: List connected projects"
+      case "deployment_check":
+        return `GitLab: Check pipelines${repo ? ` in ${repo}` : ""}`
+      case "commits":
+        return `GitLab: List recent commits${repo ? ` in ${repo}` : ""}`
+      case "diff": {
+        const sha = args.commit_sha ? ` (${args.commit_sha.substring(0, 7)})` : ""
+        return `GitLab: Get commit diff${sha}${repo ? ` in ${repo}` : ""}`
+      }
+      case "merge_requests":
+        return `GitLab: List merged MRs${repo ? ` in ${repo}` : ""}`
+      case "suggest_fix":
+        return `GitLab: Suggest fix${args.file_path ? ` for ${args.file_path.split('/').pop()}` : ""}`
+      case "apply_fix":
+        return `GitLab: Apply fix${args.suggestion_id ? ` #${args.suggestion_id}` : ""}`
+      case "commit_terraform":
+        return `GitLab: Push Terraform${repo ? ` to ${repo}` : ""}`
+      case "create_branch": {
+        const branch = args.branch || ""
+        const base = args.target_branch || "default"
+        return `GitLab: Create branch${branch ? ` '${branch}'` : ""}${repo ? ` in ${repo}` : ""} from ${base}`
+      }
+      case "push_files": {
+        const filePath = args.file_path ? args.file_path.split('/').pop() : ""
+        const branch = args.branch || ""
+        return `GitLab: Push${filePath ? ` ${filePath}` : " files"}${branch ? ` to ${branch}` : ""}${repo ? ` in ${repo}` : ""}`
+      }
+      case "create_merge_request": {
+        const branch = args.branch || ""
+        const target = args.target_branch || "default"
+        return `GitLab: Create MR from ${branch || "branch"} → ${target}${repo ? ` in ${repo}` : ""}`
+      }
+      case "delete_branch": {
+        const branch = args.branch || ""
+        return `GitLab: Delete branch${branch ? ` '${branch}'` : ""}${repo ? ` in ${repo}` : ""}`
+      }
+      default:
+        return `GitLab: ${action.replace(/_/g, " ")}`
+    }
+  } catch {
+    return "GitLab Tool"
+  }
+}
+
+function parseCIRcaCommand(toolInput: string, label: string): string {
+  try {
+    let parsed: Record<string, unknown> | null = null
+    try {
+      parsed = JSON.parse(toolInput)
+    } catch {
+      parsed = JSON.parse(toolInput.replace(/'/g, '"'))
+    }
+    const args = ((parsed as Record<string, unknown>)?.kwargs || parsed || {}) as Record<string, unknown>
+    const action = (args.action as string) || "investigate"
+    const jobPath = args.job_path || ""
+    const buildNumber = args.build_number
+    const service = args.service || ""
+    const pipelineName = args.pipeline_name || ""
+    const nodeId = args.node_id || ""
+
+    const jobRef = jobPath ? (buildNumber ? `${jobPath} #${buildNumber}` : jobPath) : ""
+    const pipelineRef = pipelineName ? (args.run_number ? `${pipelineName} #${args.run_number}` : pipelineName) : ""
+
+    switch(action) {
+      case "recent_deployments":
+        return `${label}: Recent deployments${service ? ` for ${service}` : ""}`
+      case "build_detail":
+        return `${label}: Build details${jobRef ? ` for ${jobRef}` : ""}`
+      case "pipeline_stages":
+        return `${label}: Pipeline stages${jobRef ? ` for ${jobRef}` : ""}`
+      case "stage_log":
+        return `${label}: Stage log${nodeId ? ` (${nodeId})` : ""}${jobRef ? ` for ${jobRef}` : ""}`
+      case "build_logs":
+        return `${label}: Console output${jobRef ? ` for ${jobRef}` : ""}`
+      case "test_results":
+        return `${label}: Test results${jobRef ? ` for ${jobRef}` : ""}`
+      case "blue_ocean_run":
+        return `${label}: Blue Ocean run${pipelineRef ? ` for ${pipelineRef}` : ""}`
+      case "blue_ocean_steps":
+        return `${label}: Blue Ocean steps${nodeId ? ` (${nodeId})` : ""}${pipelineRef ? ` for ${pipelineRef}` : ""}`
+      case "trace_context":
+        return `${label}: Trace context${jobRef ? ` for ${jobRef}` : ""}`
+      default:
+        return `${label}: ${action.replace(/_/g, " ")}`
+    }
+  } catch (error) {
+    return `${label}: investigate`
+  }
+}
+
+export function parseJenkinsRcaCommand(toolInput: string): string {
+  return parseCIRcaCommand(toolInput, "Jenkins")
+}
+
+export function parseCloudbeesRcaCommand(toolInput: string): string {
+  return parseCIRcaCommand(toolInput, "CloudBees")
+}
+
+export function parseNewRelicCommand(toolInput: string): string {
+  try {
+    let parsed: Record<string, unknown> | null = null
+    try {
+      parsed = JSON.parse(toolInput)
+    } catch {
+      parsed = JSON.parse(toolInput.replace(/'/g, '"'))
+    }
+    const args = ((parsed as Record<string, unknown>)?.kwargs || parsed || {}) as Record<string, unknown>
+    const resourceType = (args.resource_type as string) || ""
+    const query = (args.query as string) || ""
+    const timeRange = (args.time_range as string) || ""
+
+    switch (resourceType.toLowerCase()) {
+      case "nrql": {
+        const upper = (query || "").toUpperCase()
+        let label = "Query data"
+        if (upper.includes("FROM TRANSACTION")) label = "Query transactions"
+        else if (upper.includes("FROM LOG")) label = "Query logs"
+        else if (upper.includes("FROM SYSTEMSAMPLE") || upper.includes("FROM PROCESSSAMPLE")) label = "Query infrastructure"
+        else if (upper.includes("FROM SYNTHETICSCHECK")) label = "Query synthetics"
+        else if (upper.includes("FROM SPAN") || upper.includes("FROM DISTRIBUTEDTRACING")) label = "Query traces"
+        else if (upper.includes("FROM METRIC")) label = "Query metrics"
+        else if (upper.includes("ERROR")) label = "Query errors"
+        const time = timeRange ? ` — ${timeRange}` : ""
+        return `New Relic: ${label}${time}`
+      }
+      case "issues": {
+        return "New Relic: Fetch alert issues"
+      }
+      case "entities": {
+        const search = query.split("|")[0]?.trim() || ""
+        return search ? `New Relic: Search entities — ${search}` : "New Relic: Search entities"
+      }
+      default:
+        return `New Relic: ${resourceType || "query"}`
+    }
+  } catch {
+    return "New Relic: Query"
+  }
+}
+
+export function parseCloudflareCommand(toolName: string, toolInput: string): string {
+  const args = (() => {
+    try {
+      const parsed = JSON.parse(toolInput)
+      return parsed?.kwargs || parsed || {}
+    } catch {
+      try {
+        const parsed = JSON.parse(toolInput.replace(/'/g, '"'))
+        return parsed?.kwargs || parsed || {}
+      } catch {
+        return {}
+      }
+    }
+  })()
+
+  if (toolName === "cloudflare_list_zones") {
+    return "Cloudflare: List zones"
+  }
+
+  if (toolName === "query_cloudflare") {
+    const resource = args.resource_type || "query"
+    const label = resource.replace(/_/g, " ")
+    const parts: string[] = []
+    if (args.since) parts.push(`since ${args.since}`)
+    if (args.until) parts.push(`until ${args.until}`)
+    if (args.limit && args.limit !== 50) parts.push(`limit ${args.limit}`)
+    if (args.zone_id) parts.push(args.zone_id.substring(0, 8))
+    const detail = parts.length ? ` (${parts.join(", ")})` : ""
+    return `Cloudflare: ${label}${detail}`
+  }
+
+  if (toolName === "cloudflare_action") {
+    const action = args.action_type || "action"
+    const actionLabels: Record<string, string> = {
+      purge_cache: "Purge cache",
+      security_level: `Security level → ${args.value || "?"}`,
+      development_mode: `Dev mode → ${args.value || "?"}`,
+      dns_update: `Update DNS record${args.record_id ? ` ${args.record_id.substring(0, 8)}` : ""}`,
+      toggle_firewall_rule: `${args.paused ? "Disable" : "Enable"} firewall rule`,
+    }
+    return `Cloudflare: ${actionLabels[action] || action.replace(/_/g, " ")}`
+  }
+
+  return `Cloudflare: ${toolName.replace(/cloudflare_?/g, "").replace(/_/g, " ") || "query"}`
+}
+
+export function parseSlackCommand(toolName: string, toolInput: string): string {
+  let args: Record<string, any> = {}
+  try {
+    args = JSON.parse(toolInput.replace(/'/g, '"'))
+    if (args.kwargs) args = { ...args, ...args.kwargs }
+  } catch {
+    // fall through
+  }
+
+  if (toolName === "list_slack_channels") {
+    return "Slack: List channels"
+  }
+
+  if (toolName === "get_channel_history") {
+    const parts: string[] = []
+    if (args.channel_id) parts.push(`#${args.channel_id}`)
+    if (args.oldest) parts.push(`from ${args.oldest}`)
+    if (args.latest) parts.push(`to ${args.latest}`)
+    if (args.limit && args.limit !== 100) parts.push(`limit ${args.limit}`)
+    const detail = parts.length ? ` (${parts.join(", ")})` : ""
+    return `Slack: Get channel history${detail}`
+  }
+
+  if (toolName === "get_thread_replies") {
+    const parts: string[] = []
+    if (args.channel_id) parts.push(`#${args.channel_id}`)
+    if (args.thread_ts) parts.push(`thread ${args.thread_ts}`)
+    const detail = parts.length ? ` (${parts.join(", ")})` : ""
+    return `Slack: Get thread replies${detail}`
+  }
+
+  return `Slack: ${toolName.replace(/slack_?/g, "").replace(/_/g, " ")}`
+}

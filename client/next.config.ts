@@ -1,0 +1,110 @@
+import type { NextConfig } from "next";
+
+// Bundle analyzer for performance measurement - only load if available
+let withBundleAnalyzer: (config: NextConfig) => NextConfig;
+try {
+  withBundleAnalyzer = require('@next/bundle-analyzer')({
+    enabled: process.env.ANALYZE === 'true',
+  });
+} catch (error) {
+  // If @next/bundle-analyzer is not available, use identity function
+  withBundleAnalyzer = (config: NextConfig) => config;
+}
+
+const nextConfig: NextConfig = {
+  typescript: {
+    ignoreBuildErrors: true,
+  },
+  eslint: {
+    ignoreDuringBuilds: true,
+  },
+  cacheMaxMemorySize: 0,
+  poweredByHeader: false,
+  webpack: (config, { isServer, dev }) => {
+    // Aggressive tree shaking configuration
+    if (!isServer && !dev) {
+      // Enable aggressive tree shaking
+      config.optimization = {
+        ...config.optimization,
+        usedExports: true,
+        sideEffects: false,
+        splitChunks: {
+          ...config.optimization.splitChunks,
+          chunks: 'all',
+          cacheGroups: {
+            ...config.optimization.splitChunks?.cacheGroups,
+            // Separate heavy libraries into their own chunks
+            charts: {
+              test: /[\\/]node_modules[\\/](recharts|d3-|victory-)[\\/]/,
+              name: 'charts',
+              chunks: 'all',
+              priority: 20,
+            },
+            ui: {
+              test: /[\\/]node_modules[\\/](@radix-ui|lucide-react|framer-motion)[\\/]/,
+              name: 'ui-components',
+              chunks: 'all', 
+              priority: 15,
+            },
+            editor: {
+              test: /[\\/]node_modules[\\/](@codemirror|@lezer)[\\/]/,
+              name: 'codemirror',
+              chunks: 'all',
+              priority: 25,
+            },
+            vendor: {
+              test: /[\\/]node_modules[\\/]/,
+              name: 'vendor',
+              chunks: 'all',
+              priority: 10,
+              minSize: 100000, // Only create chunk if > 100kB
+            },
+          },
+        },
+      };
+
+      // Configure module resolution for better tree shaking  
+      // Note: Don't alias lodash globally as it breaks recharts dependencies
+    }
+
+    // Handle JSZip and other modules that need node polyfills disabled
+    if (!isServer) {
+      config.resolve.fallback = {
+        ...config.resolve.fallback,
+        fs: false,
+        path: false,
+        crypto: false,
+        stream: false,
+        buffer: false,
+        'web-worker': false,
+      };
+    }
+    
+    return config;
+  },
+  async headers() {
+    return [
+      {
+        source: '/(.*)',
+        headers: [
+          // Tell browsers to close idle connections after 120s, well before
+          // Docker Desktop's ~10min silent TCP drop window.
+          { key: 'Keep-Alive', value: 'timeout=120' },
+          { key: 'X-Frame-Options', value: 'DENY' },
+          { key: 'X-Content-Type-Options', value: 'nosniff' },
+          { key: 'Referrer-Policy', value: 'strict-origin-when-cross-origin' },
+          { key: 'Permissions-Policy', value: 'camera=(), microphone=(), geolocation=()' },
+          { key: 'Strict-Transport-Security', value: 'max-age=63072000; includeSubDomains' },
+        ],
+      },
+    ];
+  },
+  async rewrites() {
+    return [];
+  },
+  async redirects() {
+    return [];
+  },
+};
+
+export default withBundleAnalyzer(nextConfig);

@@ -1,0 +1,76 @@
+import { NextRequest, NextResponse } from 'next/server'
+import { getAuthenticatedUser } from '@/lib/auth-helper'
+import { env } from '@/lib/server-env'
+
+export async function GET() {
+  try {
+    const authResult = await getAuthenticatedUser()
+
+    if (authResult instanceof NextResponse) {
+      return authResult
+    }
+
+    const { headers: authHeaders } = authResult
+
+    const backendResp = await fetch(`${env.BACKEND_URL}/api/ssh-keys`, {
+      method: 'GET',
+      headers: authHeaders,
+    })
+
+    if (!backendResp.ok) {
+      const errorText = await backendResp.text()
+      console.error('Backend error fetching SSH keys:', backendResp.status, errorText)
+      return NextResponse.json(
+        { error: 'Failed to fetch SSH keys', keys: [] },
+        { status: backendResp.status }
+      )
+    }
+
+    const data = await backendResp.json()
+    return NextResponse.json(data)
+  } catch (error) {
+    console.error('Error fetching SSH keys:', error)
+    return NextResponse.json(
+      { error: 'Failed to fetch SSH keys', keys: [] },
+      { status: 500 }
+    )
+  }
+}
+
+export async function POST(request: NextRequest) {
+  try {
+    const authResult = await getAuthenticatedUser()
+
+    if (authResult instanceof NextResponse) {
+      return authResult
+    }
+
+    const { headers: authHeaders } = authResult
+
+    const backendResp = await fetch(`${env.BACKEND_URL}/api/ssh-keys`, {
+      method: 'POST',
+      headers: {
+        ...authHeaders,
+        'Content-Type': 'application/json',
+      },
+    })
+
+    if (!backendResp.ok) {
+      const errorText = await backendResp.text()
+      console.error('Backend error creating SSH key:', backendResp.status, errorText)
+      return NextResponse.json(
+        { error: 'Failed to create SSH key' },
+        { status: backendResp.status }
+      )
+    }
+
+    const data = await backendResp.json()
+    return NextResponse.json(data, { status: 201 })
+  } catch (error) {
+    console.error('Error creating SSH key:', error)
+    return NextResponse.json(
+      { error: 'Failed to create SSH key' },
+      { status: 500 }
+    )
+  }
+}

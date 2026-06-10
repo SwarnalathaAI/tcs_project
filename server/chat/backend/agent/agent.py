@@ -1,0 +1,1052 @@
+from langchain_core.messages import ToolMessage, AIMessage, HumanMessage
+import logging
+import os
+from chat.backend.agent.db import PostgreSQLClient
+from chat.backend.agent.llm import LLMManager, ModelConfig
+from chat.backend.agent.model_mapper import ModelMapper
+from chat.backend.agent.providers import create_chat_model, get_registry
+from chat.backend.agent.weaviate_client import WeaviateClient
+from chat.backend.agent.utils.state import State
+from chat.backend.agent.utils.tool_context_capture import ToolContextCapture
+from langchain_core.tools import StructuredTool
+from langchain_openai import ChatOpenAI
+from .tools.cloud_tools import set_websocket_context
+from chat.backend.agent.utils.prefix_cache import PrefixCacheManager
+from chat.backend.agent.prompt.prompt_builder import build_prompt_segments, assemble_system_prompt, register_prompt_cache_breakpoints
+from chat.backend.agent.utils.llm_usage_tracker import LLMUsageTracker, LLMUsage
+import time
+import asyncio
+from datetime import datetime, timezone
+from typing import Optional
+
+# Providers that must use their native SDKs even when LLM_PROVIDER_MODE=openrouter,
+# because features like Gemini thinking only work with their native SDK.
+_DIRECT_ONLY_PROVIDERS = frozenset({"vertex", "ollama", "bedrock"})
+
+
+def _extract_reasoning_from_delta(delta: dict) -> tuple:
+    """Extract reasoning text from an OpenRouter streaming delta.
+
+    Returns (reasoning_text, has_reasoning_details) where has_reasoning_details
+    indicates the delta carried a reasoning_details array regardless of whether
+    any text was extractable.
+    """
+    reasoning = delta.get("reasoning") or ""
+    reasoning_details = delta.get("reasoning_details")
+    has_reasoning_details = bool(reasoning_details) and isinstance(reasoning_details, list)
+
+    if has_reasoning_details:
+        parts = [
+            detail.get("text", "")
+            for detail in reasoning_details
+            if isinstance(detail, dict) and detail.get("text")
+        ]
+        if parts:
+            reasoning = (reasoning + "".join(parts)) if reasoning else "".join(parts)
+
+    return reasoning, has_reasoning_details
+
+
+class _ReasoningChatOpenAI(ChatOpenAI):
+    """ChatOpenAI subclass that captures OpenRouter reasoning fields.
+
+    OpenRouter returns reasoning content in delta.reasoning and/or
+    delta.reasoning_details, but LangChain's _convert_delta_to_message_chunk
+    ignores these fields. This subclass captures them into
+    additional_kwargs["reasoning_content"] so workflow.py can separate reasoning
+    from user-visible output.
+
+    For Google models via OpenRouter, reasoning arrives in reasoning_details
+    (array of objects with .text) rather than the plain reasoning string field.
+    When reasoning_details is present, the chunk's content should be treated as
+    reasoning — not streamed to the user as normal output.
+    """
+
+    def _convert_chunk_to_generation_chunk(self, chunk, default_chunk_class, base_generation_info):
+        result = super()._convert_chunk_to_generation_chunk(chunk, default_chunk_class, base_generation_info)
+        if result is None:
+            return None
+        choices = chunk.get("choices") or chunk.get("chunk", {}).get("choices") or []
+        if not choices:
+            return result
+
+        delta = choices[0].get("delta") or {}
+        reasoning, has_reasoning_details = _extract_reasoning_from_delta(delta)
+
+        if reasoning and hasattr(result.message, "additional_kwargs"):
+            result.message.additional_kwargs["reasoning_content"] = reasoning
+
+        if (reasoning or has_reasoning_details) and not delta.get("content"):
+            result.message.content = ""
+
+        return result
+
+class Agent:
+    def __init__(self, weaviate_client: WeaviateClient, postgres_client: PostgreSQLClient, websocket_sender=None, event_loop=None, ctx_len=10):
+        self.llm_manager = LLMManager()
+        self.postgres_client = postgres_client
+        self.weaviate_client = weaviate_client
+        self.ctx_len = ctx_len
+        self.websocket_sender = websocket_sender  # Store websocket_sender directly
+        self.event_loop = event_loop  # Store event loop for thread-safe async calls
+
+    def set_tool_capture(self, tool_capture):
+        """Set the tool capture instance to be used by this agent."""
+        self.tool_capture_instance = tool_capture
+        logging.info(f"Set tool capture instance for agent")
+
+    def update_websocket_sender(self, websocket_sender, event_loop=None):
+        """Update the websocket_sender reference for this agent."""
+        if not websocket_sender or not event_loop:
+            logging.warning("WEBSOCKET DEBUG: Websocket sender  or event loop is None - not updating")
+            return
+        self.websocket_sender = websocket_sender
+        self.event_loop = event_loop
+        
+        logging.debug(f"WEBSOCKET DEBUG: Updated Agent websocket_sender to {self.websocket_sender}")
+    def _cleanup_terraform_files(self, user_id: str = None, session_id: str = None):
+        """Clean up terraform files to prevent conflicts and reduce context size."""
+        # Sub-agent sessions (id format: "{parent}::sa_*") are read-only and never
+        # produce terraform files — skip cleanup so we don't trigger path validation
+        # errors on the "::" separator.
+        if session_id and "::" in session_id:
+            return
+        try:
+            from chat.backend.agent.tools.iac.iac_write_tool import get_terraform_directory
+            
+            # Get the terraform directory for this user/session
+            if user_id and session_id:
+                terraform_dir = get_terraform_directory(user_id, session_id)
+            elif user_id:
+                terraform_dir = get_terraform_directory(user_id)
+            else:
+                terraform_dir = get_terraform_directory()
+            
+            if terraform_dir.exists():
+                import shutil
+                # Clean up terraform state and cache
+                terraform_folder = terraform_dir / ".terraform"
+                if terraform_folder.exists():
+                    shutil.rmtree(terraform_folder)
+                    logging.info(f"Cleaned up .terraform folder at {terraform_folder}")
+                
+                # Clean up terraform plan files
+                for plan_file in terraform_dir.glob("*.tfplan"):
+                    plan_file.unlink()
+                    logging.info(f"Cleaned up plan file: {plan_file}")
+                
+                # Clean up terraform lock files
+                lock_file = terraform_dir / ".terraform.lock.hcl"
+                if lock_file.exists():
+                    lock_file.unlink()
+                    logging.info(f"Cleaned up lock file: {lock_file}")
+                    
+                logging.info(f"Successfully cleaned up terraform files for user {user_id}, session {session_id}")
+            else:
+                logging.info(f"No terraform directory found to clean up for user {user_id}, session {session_id}")
+                
+        except Exception as e:
+            logging.warning(f"Error during terraform cleanup: {e}")
+            # Don't raise - cleanup failures shouldn't break the main flow
+
+
+    # ---------------------------------------------------------------------
+    # Agentic multi-tool workflow (cloud orchestration)
+    # ---------------------------------------------------------------------
+    def _prompt_references_zip(self, prompt: str, attachments: list) -> bool:
+        """Return True if the prompt references a known zip file by name or generic keywords."""
+        if not prompt:
+            return False
+        prompt_lower = prompt.lower()
+        # Check for generic zip references
+        if 'zip' in prompt_lower or 'archive' in prompt_lower:
+            return True
+        # Check for specific filenames
+        if attachments:
+            for att in attachments:
+                fname = att.get('filename', '').lower()
+                if fname and fname in prompt_lower:
+                    return True
+        return False
+
+    def _get_github_username_for_user(self, user_id: str) -> str:
+        """Get GitHub username for ``user_id`` — primary App installation's account_login."""
+        try:
+            from utils.db.connection_pool import db_pool
+
+            with db_pool.get_admin_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """SELECT gi.account_login
+                             FROM user_github_installations ugi
+                             JOIN github_installations gi
+                                  ON gi.installation_id = ugi.installation_id
+                            WHERE ugi.user_id = %s
+                              AND ugi.disconnected_at IS NULL
+                              AND gi.suspended_at IS NULL
+                            ORDER BY ugi.is_primary DESC, ugi.linked_at DESC
+                            LIMIT 1""",
+                        (user_id,),
+                    )
+                    row = cur.fetchone()
+            if row:
+                return row[0]
+        except Exception as e:
+            logging.warning(f"Failed to get GitHub username for user {user_id}: {e}")
+        return "YOUR_GITHUB_USERNAME"  # Fallback
+
+    # ------------------------------------------------------------------
+    # Helper methods extracted for better readability of agentic flow
+    # ------------------------------------------------------------------
+
+    def _log_attachments(self, state: "State") -> None:
+        """Log any attachments present in the state for easier debugging."""
+        attachments = getattr(state, 'attachments', None)
+        if attachments:
+            logging.info(f"agentic_tool_flow: State has {len(attachments)} attachments")
+            for i, attachment in enumerate(attachments):
+                filename = attachment.get('filename', 'unknown')
+                is_server_path = attachment.get('is_server_path', False)
+                logging.info(f"  Attachment {i}: {filename} (server_path: {is_server_path})")
+        else:
+            logging.info("agentic_tool_flow: State has no attachments")
+
+    def _fetch_session_files(self, state: "State") -> None:
+        """Populate `state.session_files` with any terraform_dir files stored in object storage."""
+        try:
+            user_id = getattr(state, 'user_id', None)
+            session_id = getattr(state, 'session_id', None)
+            if user_id and session_id:
+                from utils.storage.storage import get_storage_manager
+                storage_manager = get_storage_manager(user_id)
+                prefix = f"{session_id}/terraform_dir/"
+                import time as _time
+                _start_ms = _time.perf_counter()
+                # Decide if we should fetch storage files now to avoid unnecessary latency
+                question_text = getattr(state, 'question', '') or ''
+                attachments = getattr(state, 'attachments', [])
+                should_fetch_storage = bool(attachments) or self._prompt_references_zip(question_text, attachments) or bool(getattr(state, 'deployment', False))
+                if should_fetch_storage:
+                    files = storage_manager.list_user_files(user_id, prefix=prefix, max_results=50)
+                    _elapsed_ms = (_time.perf_counter() - _start_ms) * 1000.0
+                    state.session_files = files
+                    logging.info(f"Fetched {len(files)} files from storage for user {user_id}, session {session_id} (took {_elapsed_ms:.1f} ms; max_results=50)")
+                else:
+                    _elapsed_ms = (_time.perf_counter() - _start_ms) * 1000.0
+                    logging.info(f"Skipping storage file fetch (no attachments/zip refs/not deploying) for user {user_id}, session {session_id} (decision took {_elapsed_ms:.1f} ms)")
+            else:
+                logging.info("Skipping storage file fetch: user_id or session_id missing")
+        except Exception as e:
+            logging.exception(f"Error fetching session files from storage: {e}")
+
+    async def agentic_tool_flow(
+        self,
+        state: State,
+        *,
+        system_prompt_override: Optional[str] = None,
+        tool_subset: Optional[list[StructuredTool]] = None,
+        max_turns: Optional[int] = None,
+    ) -> State:
+        """Execute cloud tools using the agentic workflow with streaming callbacks."""
+        
+        # ------------------------------------------------------------------
+        # 1. Pre-run enrichment & quick logging
+        # ------------------------------------------------------------------
+        self._log_attachments(state)
+        self._fetch_session_files(state)
+        
+        try:
+            # Direct imports for LangChain 1.2.6+ - no fallbacks
+            from langchain.agents import create_agent
+            from langchain_core.callbacks import BaseCallbackHandler
+            from .tools.cloud_tools import get_cloud_tools, set_user_context, set_tool_capture
+            from .middleware import ContextTrimMiddleware, _ForceToolChoice
+
+            logging.info(f"agentic_tool_flow: State has user_id {state.user_id} and session_id {state.session_id}")
+            # Set user context for tools
+            if state.user_id:
+                # Validate user_id format
+                from utils.auth.stateless_auth import is_valid_user_id
+                if not is_valid_user_id(state.user_id):
+                    logging.error(f"Invalid user_id format: '{state.user_id}' - must be a non-empty string")
+                    # Don't fail completely, but log the error
+                
+                # Get verified providers (cloud + SkillRegistry-validated integrations)
+                provider_preference = getattr(state, 'provider_preference', None)
+                if provider_preference is None:
+                    try:
+                        from chat.background.rca_prompt_builder import get_user_providers
+                        provider_preference = get_user_providers(state.user_id)
+                    except Exception as e:
+                        logging.exception(f"Error getting connected providers: {e}")
+                        provider_preference = []
+                    state.provider_preference = provider_preference
+                
+                selected_project_id = getattr(state, 'selected_project_id', None)
+                
+                # Log connected providers for debugging
+                if provider_preference:
+                    logging.info(f"Using connected providers from database: {provider_preference} (type: {type(provider_preference)})")
+                else:
+                    logging.warning("No connected providers found in database")
+                
+                set_user_context(
+                    user_id=state.user_id,
+                    session_id=state.session_id,
+                    provider_preference=provider_preference,
+                    selected_project_id=selected_project_id,
+                    state=state,
+                    mode=getattr(state, 'mode', None),
+                )
+                logging.info(f"Set user context for tools: {state.user_id}, session: {state.session_id}, provider: {provider_preference}, project: {selected_project_id}")
+            else:
+                logging.warning("No user_id in state - tools may fail")
+
+            # Use shared tool_capture instance from workflow if available, otherwise create new one
+            tool_capture = getattr(self, 'tool_capture_instance', None)
+            if not tool_capture and state.session_id and state.user_id:
+                tool_capture = ToolContextCapture(
+                    state.session_id, state.user_id,
+                    incident_id=getattr(state, 'incident_id', None),
+                    org_id=getattr(state, 'org_id', None),
+                )
+                logging.debug(f"Created new tool capture for session {state.session_id}")
+            elif tool_capture:
+                logging.debug(f"Using shared tool_capture instance from workflow")
+            
+            # Always set tool capture in thread-local context so tools can access it
+            if tool_capture:
+                set_tool_capture(tool_capture)
+                logging.debug(f"Set tool capture in thread-local context for session {state.session_id}")
+
+            # Set WebSocket context for tools so they can send completion notifications
+            if self.websocket_sender and self.event_loop:
+                set_websocket_context(self.websocket_sender, self.event_loop)
+                logging.debug("Set WebSocket context for tool completion notifications")
+            else:
+                logging.warning("No WebSocket sender available - tools won't send completion notifications")
+
+        
+            # Build system prompt as ChatPromptTemplate
+            # Get the provider preference from the state
+            provider_preference = state.provider_preference
+            logging.info(f"this bot is using {provider_preference}")
+            
+            # Determine if long-doc zip is referenced in the prompt for a short note segment
+            has_zip_ref = self._prompt_references_zip(
+                prompt_text if 'prompt_text' in locals() else getattr(state, 'question', '') or '',
+                getattr(state, 'attachments', []),
+            )
+
+            # Build modular segments
+            segments = build_prompt_segments(
+                provider_preference=provider_preference,
+                mode=getattr(state, "mode", None),
+                has_zip_reference=has_zip_ref,
+                state=state,
+            )
+
+            # Assemble final system prompt from segments
+            system_prompt_text = assemble_system_prompt(segments)
+            if system_prompt_override is not None:
+                system_prompt_text = system_prompt_override
+
+            # Get cloud tools
+            tools = get_cloud_tools()
+            if tool_subset is not None:
+                tools = tool_subset
+            
+            
+            prompt_text = ''
+            if state.messages and hasattr(state.messages[-1], 'content'):
+                # Handle both string and multimodal content
+                last_content = state.messages[-1].content
+                if isinstance(last_content, str):
+                    prompt_text = last_content
+                elif isinstance(last_content, list):
+                    # Extract text parts
+                    prompt_text = ' '.join([p['text'] if isinstance(p, dict) and p.get('type') == 'text' else str(p) for p in last_content])
+            # Only include zip-related tools if referenced
+            if not self._prompt_references_zip(prompt_text, getattr(state, 'attachments', [])):
+                tools = [t for t in tools if getattr(t, 'name', None) not in ('analyze_zip_file', 'rag_index_zip')]
+
+            # Register canonicalized prefix + tools with cache middleware.
+            # Skip for sub-agents: their `system_prompt_override` (the role brief)
+            # is not built from `segments`, so registering with `segments=segments`
+            # would poison the lead's prefix cache with a mismatched prompt.
+            try:
+                pcm = PrefixCacheManager.get_instance()
+                provider = None
+                # Determine provider from state/provider_preference
+                pref = getattr(state, 'provider_preference', None)
+                if isinstance(pref, list) and pref:
+                    provider = pref[0]
+                elif isinstance(pref, str):
+                    provider = pref
+
+                # Only register cache if provider is set AND we're the lead agent
+                if provider and system_prompt_override is None:
+                    provider = provider.lower()
+                    tenant_id = getattr(state, 'user_id', None) or "public"
+                    # Register segmented cache breakpoints: tools, system_invariant, provider_constraints, regional_rules, ephemeral
+                    register_prompt_cache_breakpoints(
+                        pcm=pcm,
+                        segments=segments,
+                        tools=tools,
+                        provider=provider,
+                        tenant_id=tenant_id,
+                    )
+                    try:
+                        from chat.backend.agent.utils.telemetry import emit_vendor_cache_event
+                        emit_vendor_cache_event(provider, "segments_registered", {"has_ephemeral": bool(segments.ephemeral_rules)})
+                    except Exception:
+                        pass
+            except Exception as e:
+                logging.debug(f"Prefix cache registration failed: {e}")
+            # Check if state contains multimodal content to determine model
+            has_images = False
+            try:
+                for message in state.messages:
+                    if hasattr(message, 'content') and isinstance(message.content, list):
+                        for content_part in message.content:
+                            if isinstance(content_part, dict) and content_part.get('type') == 'image_url':
+                                has_images = True
+                                break
+                    if has_images:
+                        break
+            except Exception as e:
+                logging.warning(f"Error checking for multimodal content: {e}")
+                
+            # Determine which model to use based on user selection and content type
+            if state.model:
+                # Use selected model from frontend
+                model_name = state.model
+                logging.info(f"Using user-selected model for agentic workflow: {model_name}")
+            elif has_images:
+                # Fall back to vision model for images if no model selected
+                model_name = ModelConfig.VISION_MODEL
+                logging.info(f"Using vision model for agentic workflow: {model_name}")
+            else:
+                # Default main model
+                model_name = ModelConfig.MAIN_MODEL
+                logging.info(f"Using default main model for agentic workflow: {model_name}")
+            
+            
+            # Create a custom callback for tracking LLM usage
+            class AgentLLMUsageCallback(BaseCallbackHandler):
+                """Tracks LLM usage using provider-reported usage_metadata."""
+                def __init__(self, user_id: str, session_id: str, model_name: str, api_provider: str):
+                    self.user_id = user_id
+                    self.session_id = session_id
+                    self.model_name = model_name
+                    self.api_provider = api_provider
+                    self.current_calls = {}
+                    
+                def on_llm_start(self, serialized, prompts, run_id=None, **kwargs):
+                    """Record call start time."""
+                    try:
+                        if run_id:
+                            self.current_calls[run_id] = {
+                                'start_time': time.time()
+                            }
+                    except Exception as e:
+                        logging.warning(f"Error tracking agent LLM start: {e}")
+                
+                def on_llm_end(self, response, run_id=None, **kwargs):
+                    """Track LLM call end using provider-reported usage_metadata."""
+                    try:
+                        if not run_id or run_id not in self.current_calls:
+                            return
+                        
+                        call_info = self.current_calls.pop(run_id)
+                        
+                        input_tokens = 0
+                        output_tokens = 0
+
+                        # Extract real token counts from provider usage_metadata
+                        cached_input_tokens = 0
+                        if hasattr(response, 'generations'):
+                            for gen_list in response.generations:
+                                for gen in gen_list:
+                                    msg = getattr(gen, 'message', None)
+                                    if msg and getattr(msg, 'usage_metadata', None):
+                                        um = msg.usage_metadata
+                                        input_tokens = um.get('input_tokens', 0)
+                                        output_tokens = um.get('output_tokens', 0)
+                                        details = um.get('input_token_details', {})
+                                        if isinstance(details, dict):
+                                            cached_input_tokens = details.get('cache_read', 0)
+                                        break
+                                if input_tokens > 0:
+                                    break
+
+                        # Also check llm_output for OpenAI-style token_usage
+                        if input_tokens == 0 and hasattr(response, 'llm_output') and response.llm_output:
+                            token_usage = response.llm_output.get('token_usage', {})
+                            input_tokens = token_usage.get('prompt_tokens', 0)
+                            output_tokens = token_usage.get('completion_tokens', 0)
+                            prompt_details = token_usage.get('prompt_tokens_details', {})
+                            if isinstance(prompt_details, dict):
+                                cached_input_tokens = prompt_details.get('cached_tokens', 0)
+
+                        if input_tokens == 0 and output_tokens == 0:
+                            logging.warning(f"No provider usage_metadata for {self.model_name} - tokens will be 0")
+
+                        estimated_cost = LLMUsageTracker.calculate_cost(
+                            input_tokens, output_tokens, self.model_name,
+                            cached_input_tokens=cached_input_tokens,
+                        )
+                        
+                        usage = LLMUsage(
+                            user_id=self.user_id,
+                            session_id=self.session_id,
+                            model_name=self.model_name,
+                            api_provider=self.api_provider,
+                            request_type="agent_workflow",
+                            input_tokens=input_tokens,
+                            output_tokens=output_tokens,
+                            estimated_cost=estimated_cost,
+                            response_time_ms=int((time.time() - call_info['start_time']) * 1000),
+                            error_message=None,
+                            request_metadata={'agent_executor': True}
+                        )
+                        
+                        if LLMUsageTracker.store_usage(usage):
+                            logging.info(f"Agent LLM Tracked: {self.model_name} - {input_tokens}+{output_tokens} tokens - ${estimated_cost:.6f}")
+                        else:
+                            logging.warning("Failed to store agent LLM usage")
+                    except Exception as e:
+                        logging.warning(f"Error tracking agent LLM end: {e}")
+            
+            # Get provider mode from LLM manager
+            provider_mode = self.llm_manager.provider_mode
+            
+            # Detect the actual provider from model prefix (e.g., "google/gemini-3.1-pro" → "google")
+            detected_provider = ModelMapper.detect_provider(model_name)
+            is_direct_only = detected_provider in _DIRECT_ONLY_PROVIDERS
+
+            # Create the usage tracking callback with correct provider
+            usage_callback = AgentLLMUsageCallback(
+                user_id=state.user_id,
+                session_id=state.session_id,
+                model_name=model_name,
+                api_provider=detected_provider
+            )
+
+            # Route to native SDK when provider_mode is direct, or when the model's
+            # provider requires its native SDK (e.g., Gemini thinking needs ChatGoogleGenerativeAI).
+            _use_direct = provider_mode != "openrouter" or is_direct_only
+
+            logging.info(f"Provider routing: model={model_name}, detected={detected_provider}, mode={provider_mode}, use_direct={_use_direct}")
+
+            effective_mode = "direct" if is_direct_only else provider_mode
+            if _use_direct:
+                streaming_llm = create_chat_model(
+                    model=model_name,
+                    temperature=self.llm_manager.main_llm.temperature,
+                    provider_mode=effective_mode,
+                    streaming=True,
+                    callbacks=[usage_callback],
+                )
+            else:
+                # Use OpenRouter mode
+                openrouter_api_key = os.getenv("OPENROUTER_API_KEY")
+                if not openrouter_api_key:
+                    raise ValueError("OPENROUTER_API_KEY environment variable is not set")
+
+                openrouter_model_name = ModelMapper.get_native_name(model_name, "openrouter")
+
+                # Enable reasoning via OpenRouter's unified reasoning param
+                openrouter_model_kwargs = {}
+                is_background = getattr(state, "is_background", False)
+                if detected_provider == "openai":
+                    from chat.backend.agent.providers.openai_provider import OpenAIProvider
+                    native = model_name.split("/", 1)[-1] if "/" in model_name else model_name
+                    if OpenAIProvider._supports_reasoning(native):
+                        openrouter_model_kwargs["extra_body"] = {"reasoning": {"effort": "high"}}
+                        logging.info(f"Enabled reasoning effort=high for {openrouter_model_name} via OpenRouter")
+                elif detected_provider == "google":
+                    # OpenRouter path only. Direct Google SDK uses structured
+                    # thinking blocks filtered by include_thinking=False downstream.
+                    reasoning_cfg = {"effort": "high"}
+                    if not is_background:
+                        reasoning_cfg["exclude"] = True
+                    openrouter_model_kwargs["extra_body"] = {"reasoning": reasoning_cfg}
+                    logging.info(f"Enabled reasoning effort=high for {openrouter_model_name} via OpenRouter (exclude={not is_background})")
+
+                streaming_llm = _ReasoningChatOpenAI(
+                    model=openrouter_model_name,
+                    temperature=self.llm_manager.main_llm.temperature,
+                    streaming=True,
+                    stream_usage=True,
+                    openai_api_base="https://openrouter.ai/api/v1",
+                    openai_api_key=openrouter_api_key,
+                    callbacks=[usage_callback],
+                    request_timeout=120.0,
+                    max_retries=3,
+                    model_kwargs=openrouter_model_kwargs,
+                )
+            
+            # Create the agent using new LangChain 1.2.6+ API
+            # Tool outputs are capped/summarized upstream (utils/tool_output_cap.py).
+            # ContextSafetyMiddleware is a lightweight safety net that also injects
+            # correlated RCA context updates into background sessions.
+            middlewares = [ContextTrimMiddleware(model_name=model_name)]
+            # Label the forced tool_choice by the provider that actually *serves* the
+            # model, not its id prefix: under LLM_PROVIDER_MODE=<provider> a clean
+            # anthropic/ model is served by e.g. Bedrock, whose client needs a different
+            # tool_choice format than the Anthropic API.
+            tool_choice_provider = (
+                get_registry().resolve_provider_name(model_name, effective_mode)
+                if _use_direct
+                else "openrouter"
+            )
+            if getattr(state, "trigger_action_id", None):
+                middlewares.insert(
+                    0, _ForceToolChoice("trigger_action", provider=tool_choice_provider)
+                )
+            elif getattr(state, "trigger_rca_requested", False):
+                middlewares.insert(
+                    0, _ForceToolChoice("trigger_rca", provider=tool_choice_provider)
+                )
+
+            agent_graph = create_agent(
+                model=streaming_llm,
+                tools=tools,
+                system_prompt=system_prompt_text,
+                middleware=middlewares,
+            )
+
+      
+            try:         
+                # Get recursion limit from environment variable (required)
+                env_limit = int(os.environ["AGENT_RECURSION_LIMIT"])
+                max_iterations = env_limit
+                if max_turns is not None:
+                    if max_turns <= 0:
+                        raise ValueError("max_turns must be a positive integer")
+                    # max_turns is logical ReAct turns (LLM call + tool node = 1 turn).
+                    # LangGraph counts each super-step toward recursion_limit, so we
+                    # need ~2x + a small buffer for the terminal write_findings call.
+                    requested = max_turns * 2 + 2
+                    max_iterations = min(requested, env_limit)
+                    if requested > env_limit:
+                        logging.info(
+                            "agent: max_turns=%d wants recursion_limit=%d but "
+                            "AGENT_RECURSION_LIMIT=%d caps it — sub-agent will be throttled",
+                            max_turns, requested, env_limit,
+                        )
+
+                # Prepare chat history for the agent - handle LangChain message objects
+                chat_history = []
+                
+                # Use only the last self.ctx_len messages from history (exclude the current user message)
+                prev_messages = state.messages[:-1]
+                if len(prev_messages) > self.ctx_len:
+                    prev_messages = prev_messages[-self.ctx_len:]
+
+                # Build chat_history by preserving original LangChain message objects
+                # so that AIMessage(tool_calls) → ToolMessage pairs stay intact
+                # (required by the Anthropic API).
+                for msg in prev_messages:
+                    if isinstance(msg, HumanMessage):
+                        chat_history.append(msg)
+                    elif isinstance(msg, AIMessage):
+                        if hasattr(msg, 'tool_calls') and msg.tool_calls:
+                            # Preserve the full AIMessage so tool_call ids are kept
+                            chat_history.append(msg)
+                        else:
+                            if msg.content:
+                                chat_history.append(msg)
+                    elif isinstance(msg, ToolMessage):
+                        tool_name = getattr(msg, 'name', 'unknown_tool')
+                        tool_result = msg.content
+
+                        if (tool_capture and 
+                            hasattr(tool_capture, 'summarized_tool_results') and 
+                            hasattr(msg, 'tool_call_id') and 
+                            msg.tool_call_id in tool_capture.summarized_tool_results):
+                            summarized_data = tool_capture.summarized_tool_results[msg.tool_call_id]
+                            tool_result = summarized_data['summarized_output']
+                            logging.info(f"Using summarized tool result for {tool_name} in chat history")
+                        else:
+                            if isinstance(tool_result, str) and len(tool_result) > 4000:
+                                tool_result = tool_result[:4000] + "\n...[truncated for context reduction]"
+
+                        # Preserve as ToolMessage so the AIMessage→ToolMessage pair stays valid
+                        chat_history.append(ToolMessage(
+                            content=tool_result,
+                            tool_call_id=getattr(msg, 'tool_call_id', ''),
+                            name=tool_name,
+                        ))
+                    elif isinstance(msg, dict):
+                        if msg.get("role") == "user":
+                            chat_history.append(HumanMessage(content=msg.get("content", "")))
+                        elif msg.get("role") == "assistant":
+                            tool_calls = msg.get("tool_calls")
+                            if tool_calls:
+                                chat_history.append(AIMessage(
+                                    content=msg.get("content", ""),
+                                    tool_calls=tool_calls,
+                                ))
+                            else:
+                                chat_history.append(AIMessage(content=msg.get("content", "")))
+                        elif msg.get("role") == "tool":
+                            tool_name = msg.get("name", "unknown_tool")
+                            tool_result = msg.get("content", "")
+                            tool_call_id = msg.get("tool_call_id", "")
+                            if tool_call_id:
+                                chat_history.append(ToolMessage(
+                                    content=tool_result,
+                                    tool_call_id=tool_call_id,
+                                    name=tool_name,
+                                ))
+                            else:
+                                chat_history.append(HumanMessage(content=f"[Tool Result: {tool_name}] {tool_result}"))
+                    else:
+                        chat_history.append(HumanMessage(content=getattr(msg, 'content', "")))
+
+                # Drop orphaned ToolMessages at the start whose AIMessage was
+                # truncated away — Anthropic rejects tool_result without a
+                # preceding tool_use.
+                available_tool_call_ids: set = set()
+                for m in chat_history:
+                    if isinstance(m, AIMessage) and getattr(m, 'tool_calls', None):
+                        for tc in m.tool_calls:
+                            tc_id = tc.get('id') if isinstance(tc, dict) else getattr(tc, 'id', None)
+                            if tc_id:
+                                available_tool_call_ids.add(tc_id)
+
+                answered_tool_call_ids: set = set()
+                for m in chat_history:
+                    if isinstance(m, ToolMessage):
+                        tc_id = getattr(m, 'tool_call_id', None)
+                        if tc_id:
+                            answered_tool_call_ids.add(tc_id)
+
+                cleaned_history = []
+                for m in chat_history:
+                    if isinstance(m, ToolMessage):
+                        tc_id = getattr(m, 'tool_call_id', None)
+                        if tc_id and tc_id not in available_tool_call_ids:
+                            logging.info(f"Dropping orphaned ToolMessage (tool_call_id={tc_id})")
+                            continue
+                    if isinstance(m, AIMessage) and getattr(m, 'tool_calls', None):
+                        tc_ids = []
+                        for tc in m.tool_calls:
+                            tc_id = tc.get('id') if isinstance(tc, dict) else getattr(tc, 'id', None)
+                            if tc_id:
+                                tc_ids.append(tc_id)
+                        answered = [tid for tid in tc_ids if tid in answered_tool_call_ids]
+                        unanswered = [tid for tid in tc_ids if tid not in answered_tool_call_ids]
+
+                        if tc_ids and not answered:
+                            text = m.content or ""
+                            if text:
+                                cleaned_history.append(AIMessage(content=text))
+                            logging.info(f"Stripped orphaned tool_calls from AIMessage ({len(tc_ids)} calls)")
+                            continue
+                        elif unanswered:
+                            kept_calls = [
+                                tc for tc in m.tool_calls
+                                if (tc.get('id') if isinstance(tc, dict) else getattr(tc, 'id', None)) in answered_tool_call_ids
+                            ]
+                            patched = AIMessage(content=m.content or "", tool_calls=kept_calls)
+                            cleaned_history.append(patched)
+                            for uid in unanswered:
+                                available_tool_call_ids.discard(uid)
+                            logging.info(
+                                f"Removed {len(unanswered)} unanswered tool_calls from AIMessage "
+                                f"(kept {len(kept_calls)})"
+                            )
+                            continue
+                    cleaned_history.append(m)
+                chat_history = cleaned_history
+
+
+                # Preflight context compression for LLM prompt only (does not alter stored messages)
+                if prev_messages:
+                    try:
+                        from chat.backend.agent.utils.chat_context_manager import ChatContextManager
+                        from langchain_core.messages import SystemMessage as _SystemMessage
+                        if ChatContextManager.should_summarize_context(prev_messages, model_name):
+                            summary_text = ChatContextManager.create_conversation_summary(prev_messages)
+                            chat_history = [
+                                _SystemMessage(content=(
+                                    "[CONVERSATION SUMMARY - Preflight]\n\n"
+                                    f"{summary_text}\n\n"
+                                    "[END SUMMARY]"
+                                ))
+                            ]
+                            logging.info(f"Preflight context compression applied for session {state.session_id}")
+                    except Exception as e:
+                        logging.warning(f"Preflight context compression failed: {e}")
+
+                # Execute the agent - get current query from last message
+                # For multimodal messages, we need to preserve the entire structure
+                if isinstance(state.messages[-1], HumanMessage):
+                    current_query = state.messages[-1].content
+                    # If content is a list (multimodal), extract just the text for the query
+                    # but keep the full message structure in chat_history
+                    if isinstance(current_query, list):
+                        # Extract text parts for the query string
+                        text_parts = []
+                        for part in current_query:
+                            if isinstance(part, dict) and part.get('type') == 'text':
+                                text_parts.append(part.get('text', ''))
+                            elif isinstance(part, str):
+                                text_parts.append(part)
+                        current_query = ' '.join(text_parts)
+                        logging.info(f"Extracted text from multimodal message: {current_query}")
+                elif isinstance(state.messages[-1], dict):
+                    current_query = state.messages[-1].get("content", "")
+                else:
+                    current_query = str(state.messages[-1])
+                    
+                # Inject conversation context to help agent remember original goals
+                context_injection = ""
+                if len(chat_history) > 0:
+                    # Find the original request (first human message)
+                    original_request = None
+                    for msg in chat_history:
+                        if isinstance(msg, HumanMessage):
+                            content = msg.content
+                            if isinstance(content, list):
+                                text_parts = [p.get('text', '') if isinstance(p, dict) else str(p) for p in content]
+                                content = ' '.join(text_parts)
+                            if isinstance(content, str) and content.startswith(
+                                ("[Tool Result:", "[CONVERSATION SUMMARY")
+                            ):
+                                continue
+                            original_request = content
+                            break
+                    
+                    if original_request and original_request != current_query:
+                        context_injection = f"\n\nCONTEXT REMINDER: The original request in this conversation was: '{original_request}'. "
+                        context_injection += "If the current message relates to handling errors or changing approaches for that original task, "
+                        context_injection += "make sure to apply the same original goal/requirements in the new context."
+                        current_query += context_injection
+                
+                # Build messages list for new create_agent API
+                # chat_history already contains proper LangChain message objects
+                # with AIMessage→ToolMessage pairs preserved for Anthropic compatibility.
+                from langchain_core.messages import SystemMessage
+                agent_messages = []
+                
+                for msg in chat_history:
+                    # Convert any stray SystemMessage to HumanMessage to avoid
+                    # non-consecutive system messages (Anthropic rejects those).
+                    if isinstance(msg, SystemMessage):
+                        agent_messages.append(HumanMessage(content=f"[System Context] {msg.content}"))
+                    else:
+                        agent_messages.append(msg)
+                
+                # Add current query as HumanMessage
+                last_message = state.messages[-1]
+                if isinstance(last_message, HumanMessage) and isinstance(last_message.content, list):
+                    # Multimodal message - use directly
+                    agent_messages.append(HumanMessage(content=last_message.content))
+                else:
+                    agent_messages.append(HumanMessage(content=current_query))
+                
+                # Execute the agent workflow using new API with streaming
+                try:
+                    # Retry logic for network errors
+                    for attempt in range(3):
+                        try:
+                            # Use astream_events for token-by-token streaming
+                            logging.info(f"Starting agent token streaming for session {state.session_id}")
+                            result = None
+                            event_count = 0
+                            token_count = 0
+                            event_types_seen = set()
+                            
+                            async for event in agent_graph.astream_events(
+                                {"messages": agent_messages},
+                                config={"recursion_limit": max_iterations},
+                                version="v2"
+                            ):
+                                event_count += 1
+                                event_type = event.get("event")
+                                event_name = event.get("name", "")
+                                event_types_seen.add(event_type)
+                                
+                                # Debug: log first 10 events to see what we're getting
+                                if event_count <= 10:
+                                    logging.info(f"Event #{event_count}: type={event_type}, name={event_name}")
+                                
+                                # Track tokens (streaming is handled by workflow.py -> main_chatbot.py)
+                                if event_type == "on_chat_model_stream":
+                                    chunk_data = event.get("data", {})
+                                    chunk_obj = chunk_data.get("chunk")
+                                    if chunk_obj and hasattr(chunk_obj, 'content') and chunk_obj.content:
+                                        token_count += 1
+                                        # Log first few tokens for debugging
+                                        if token_count <= 5:
+                                            logging.info(f"Streaming token #{token_count}: '{chunk_obj.content}'")
+
+                                # Handle tool call events
+                                elif event_type == "on_chat_model_end":
+                                    # Check for tool calls in the final message
+                                    chunk_data = event.get("data", {})
+                                    output = chunk_data.get("output")
+                                    if output and hasattr(output, 'tool_calls') and output.tool_calls:
+                                        logging.debug(f"Detected {len(output.tool_calls)} tool calls at model end")
+                                        # Mirror tool calls into the locally-bound tool_capture so
+                                        # sub-agents (whose tool_capture isn't reachable from the
+                                        # parent workflow's _process_tool_calls_from_chunk) still
+                                        # build a per-sub-agent tool_history. Lead-agent flows
+                                        # already populate via workflow.py — duplicates are
+                                        # deduped by tool_call_id in _extract_tool_call_history.
+                                        if tool_capture is not None:
+                                            for tc in output.tool_calls:
+                                                try:
+                                                    tc_id = tc.get('id') if isinstance(tc, dict) else getattr(tc, 'id', None)
+                                                    tc_name = tc.get('name') if isinstance(tc, dict) else getattr(tc, 'name', None)
+                                                    tc_args = tc.get('args') if isinstance(tc, dict) else getattr(tc, 'args', {})
+                                                    if not tc_id or not tc_name or tc_args is None:
+                                                        continue
+                                                    # Register into current_tool_calls so the
+                                                    # cloud_tools wrapper can match this call
+                                                    # on completion and fire capture_tool_end.
+                                                    # Without this, sub-agent execution_steps
+                                                    # rows stay status='running' forever.
+                                                    try:
+                                                        tool_capture.capture_tool_start(tc_name, tc_args, tool_call_id=tc_id)
+                                                    except Exception:
+                                                        logging.debug("agent: capture_tool_start mirror failed", exc_info=True)
+                                                    if not hasattr(tool_capture, 'tool_history'):
+                                                        continue
+                                                    tool_capture.tool_history.append({
+                                                        "tool_call_id": tc_id,
+                                                        "tool_name": tc_name,
+                                                        "input": tc_args,
+                                                        "output_excerpt": "",
+                                                        "is_error": False,
+                                                        "started_at": datetime.now(timezone.utc).isoformat(),
+                                                        "completed_at": None,
+                                                    })
+                                                except Exception:
+                                                    logging.debug("agent: tool_history mirror failed", exc_info=True)
+                                elif event_type == "on_tool_end":
+                                    # Update the matching tool_history entry with output excerpt.
+                                    if tool_capture is not None and hasattr(tool_capture, 'tool_history'):
+                                        try:
+                                            data = event.get("data", {}) or {}
+                                            output = data.get("output")
+                                            # The ToolMessage returned by the tool carries the
+                                            # tool_call_id that matches the AIMessage tool call
+                                            # (and therefore the entry stored at on_chat_model_end).
+                                            # event.run_id is the per-node LangGraph UUID, not the
+                                            # model-generated tool_call_id, so it never matches.
+                                            tc_id = (
+                                                getattr(output, 'tool_call_id', None)
+                                                or (output.get('tool_call_id') if isinstance(output, dict) else None)
+                                                or (data.get("input", {}) or {}).get("tool_call_id")
+                                                or event.get("run_id")
+                                            )
+                                            output_str = ""
+                                            is_error = False
+                                            if output is not None:
+                                                content = getattr(output, 'content', output)
+                                                output_str = content if isinstance(content, str) else str(content)
+                                                is_error = bool(getattr(output, 'is_error', False) or getattr(output, 'status', '') == 'error')
+                                            # Find matching entry by tool_call_id (last write wins)
+                                            for entry in reversed(tool_capture.tool_history):
+                                                entry_id = entry.get("tool_call_id")
+                                                if entry_id and tc_id and entry_id == tc_id and not entry.get("completed_at"):
+                                                    entry["output_excerpt"] = output_str[:1000]
+                                                    entry["is_error"] = is_error
+                                                    entry["completed_at"] = datetime.now(timezone.utc).isoformat()
+                                                    break
+                                        except Exception:
+                                            logging.debug("agent: on_tool_end update failed", exc_info=True)
+                                
+                                # Capture final state from chain end events
+                                elif event_type == "on_chain_end" and event_name == "LangGraph":
+                                    # This is the final result from the agent graph
+                                    output_data = event.get("data", {}).get("output")
+                                    if output_data:
+                                        result = output_data
+                                        logging.debug(f"Captured final agent result at chain end")
+                            
+                            logging.info(f"Agent streaming completed for session {state.session_id} - received {event_count} events, {token_count} tokens")
+                            logging.info(f"Event types seen: {sorted(event_types_seen)}")
+                            break # Break retry loop on success
+                        except Exception as e:
+                            error_str = str(e)
+                            error_type = type(e).__name__
+                            # Check for network/protocol errors that should be retried
+                            is_network_error = any(kw in error_str for kw in [
+                                "ReadError", 
+                                "ConnectError", 
+                                "Timeout",
+                                "RemoteProtocolError",
+                                "incomplete chunked read",
+                                "peer closed connection"
+                            ]) or "RemoteProtocolError" in error_type
+                            if attempt < 2 and is_network_error:
+                                logging.warning(f"Network error (attempt {attempt+1}/3): {e}. Retrying...")
+                                await asyncio.sleep(2 * (attempt + 1))
+                            else:
+                                raise
+                                
+                except Exception as e:
+                    logging.exception(f"Agent execution failed after retries: {e}")
+                    # Create error response message
+                    error_msg = AIMessage(content=f"Error: {str(e)}\n\nTry a different approach.")
+                    state.messages.append(error_msg)
+                    return state
+                
+                # Process result from streaming API - result contains messages from final values event
+                # The new create_agent API returns a dict with 'messages' key
+                # Messages are in order: input messages + new AI responses + tool calls + tool results + final response
+                if result and 'messages' in result:
+                    new_messages = result['messages']
+                    # Filter out messages that were already in our input (agent_messages)
+                    # Use message IDs to avoid duplicates, as message objects might not compare correctly
+                    input_message_ids = {id(msg) for msg in agent_messages}
+                    
+                    for msg in new_messages:
+                        # Only append messages that weren't in our input
+                        if id(msg) not in input_message_ids:
+                            state.messages.append(msg)
+                elif result:
+                    # Fallback: try to extract final message (shouldn't happen with new API)
+                    logging.warning(f"Unexpected result format from create_agent: {type(result)}")
+                    final_content = result.get('output', str(result))
+                    final_ai_message = AIMessage(content=final_content)
+                    state.messages.append(final_ai_message)
+                else:
+                    logging.warning("No final result received from agent streaming - messages may have been streamed directly")
+                
+                return state
+                
+            finally:   
+                # ALWAYS cleanup terraform files after any deployment workflow (success or failure)
+                # This prevents SSH key errors, conflicts, and reduces context size in future runs
+                if isinstance(state.messages[-1], (HumanMessage, dict)):
+                    last_msg_content = state.messages[-1].content if isinstance(state.messages[-1], HumanMessage) else state.messages[-1].get("content", "")
+                else:
+                    last_msg_content = str(state.messages[-1])
+                    
+                # Check if this was a deployment-related workflow
+                if "deploy" in last_msg_content.lower() or "terraform" in last_msg_content.lower():
+                    try:
+                        self._cleanup_terraform_files(state.user_id, state.session_id)
+                        
+                    except Exception as cleanup_error:
+                        logging.warning(f"Failed to cleanup terraform files: {cleanup_error}")
+                        # Don't let cleanup errors break the flow
+            
+        except Exception as e:
+            logging.exception(f"Error in agentic_tool_flow: {e}")
+            
+            # Still attempt cleanup on error
+            try:
+                self._cleanup_terraform_files(state.user_id if hasattr(state, 'user_id') else None)
+                
+            except Exception as cleanup_err:
+                logging.debug(f"Cleanup error in error handler: {cleanup_err}", exc_info=True)
+                
+            raise

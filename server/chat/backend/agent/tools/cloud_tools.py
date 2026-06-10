@@ -1,0 +1,2524 @@
+from typing import Any, Dict, Optional, Tuple
+import threading
+import json
+import asyncio
+import logging
+from functools import wraps
+from datetime import datetime
+import time
+
+from .output_sanitizer import truncate_json_fields
+from utils.security.config import config as _guardrails_config
+from utils.security.output_redaction import redact as _redact
+from utils.security.audit_events import emit_redaction_event as _emit_redaction
+
+logger = logging.getLogger(__name__)
+
+# Import cloud tools
+from .iac_tool import run_iac_tool
+
+# Alias unified IaC entry point for export convenience
+iac_tool = run_iac_tool
+from .github_commit_tool import github_commit, GitHubCommitArgs
+from .github_rca_tool import github_rca, GitHubRCAArgs
+from .github_fix_tool import github_fix, GitHubFixArgs
+from .github_repos_tool import get_connected_repos, GetConnectedReposArgs
+from .list_clusters_tool import get_connected_clusters, GetConnectedClustersArgs
+from utils.auth.github_auth_router import is_github_connected
+from .jenkins_rca_tool import jenkins_rca, JenkinsRCAArgs, is_jenkins_connected
+from .cloudbees_rca_tool import cloudbees_rca, CloudBeesRCAArgs, is_cloudbees_connected
+from .spinnaker_rca_tool import spinnaker_rca, SpinnakerRCAArgs, is_spinnaker_connected
+from .trigger_rca_tool import trigger_rca, TriggerRCAArgs
+from .trigger_action_tool import trigger_action, TriggerActionArgs
+
+# Visualization trigger caching
+from cachetools import TTLCache
+_viz_triggers: TTLCache = TTLCache(maxsize=100, ttl=3600)  # 1 hour TTL
+
+# Strong references for fire-and-forget tasks so they aren't GC'd before completion.
+_background_tasks: "set[asyncio.Task]" = set()
+from chat.backend.constants import MAX_TOOL_OUTPUT_CHARS
+# github_apply_fix is intentionally NOT exposed as an LLM-callable tool — it
+# creates a PR and must require explicit user approval via the Incidents UI's
+# "Create Pull Request" button. The route handler in incidents_routes.py
+# imports github_apply_fix directly.
+from .gitlab_tool import gitlab_tool, GitLabToolArgs
+from routes.gitlab.gitlab_api_utils import is_gitlab_connected
+from .cloud_exec_tool import cloud_exec
+
+from .zip_file_tool import analyze_zip_file
+from .cloud_provider_utils import determine_target_provider_from_context
+from .rag_indexer_tool import rag_index_zip, RAGIndexZipArgs
+from .web_search_tool import web_search, WebSearchArgs
+from .terminal_exec_tool import terminal_exec
+from .tailscale_ssh_tool import tailscale_ssh, is_tailscale_connected
+from .confluence_runbook_tool import confluence_runbook_parse, ConfluenceRunbookArgs
+from .confluence_search_tool import (
+    confluence_search_similar,
+    confluence_search_runbooks,
+    confluence_fetch_page,
+    ConfluenceSearchSimilarArgs,
+    ConfluenceSearchRunbookArgs,
+    ConfluenceFetchPageArgs,
+)
+from .sharepoint_search_tool import (
+    sharepoint_search,
+    sharepoint_fetch_page,
+    sharepoint_fetch_document,
+    sharepoint_create_page,
+    SharePointSearchArgs,
+    SharePointFetchPageArgs,
+    SharePointFetchDocumentArgs,
+    SharePointCreatePageArgs,
+)
+from .splunk_tool import (
+    search_splunk,
+    list_splunk_indexes,
+    list_splunk_sourcetypes,
+    is_splunk_connected,
+    SplunkSearchArgs,
+    SplunkListIndexesArgs,
+    SplunkListSourcetypesArgs,
+)
+from .incidentio_tool import (
+    list_incidentio_incidents,
+    get_incidentio_incident,
+    get_incidentio_timeline,
+    is_incidentio_connected,
+    ListIncidentsArgs,
+    GetIncidentArgs,
+    GetTimelineArgs,
+)
+from .coroot_tool import (
+    coroot_get_incidents,
+    coroot_get_incident_detail,
+    coroot_get_applications,
+    coroot_get_app_detail,
+    coroot_get_app_logs,
+    coroot_get_traces,
+    coroot_get_service_map,
+    coroot_query_metrics,
+    coroot_get_deployments,
+    coroot_get_nodes,
+    coroot_get_overview_logs,
+    coroot_get_node_detail,
+    coroot_get_costs,
+    coroot_get_risks,
+    is_coroot_connected,
+    CorootGetIncidentsArgs,
+    CorootGetIncidentDetailArgs,
+    CorootGetApplicationsArgs,
+    CorootGetAppDetailArgs,
+    CorootGetAppLogsArgs,
+    CorootGetTracesArgs,
+    CorootGetServiceMapArgs,
+    CorootQueryMetricsArgs,
+    CorootGetDeploymentsArgs,
+    CorootGetNodesArgs,
+    CorootGetOverviewLogsArgs,
+    CorootGetNodeDetailArgs,
+    CorootGetCostsArgs,
+    CorootGetRisksArgs,
+)
+from .dynatrace_tool import (
+    query_dynatrace,
+    is_dynatrace_connected,
+    QueryDynatraceArgs,
+)
+from .datadog_tool import (
+    query_datadog,
+    is_datadog_connected,
+    QueryDatadogArgs,
+)
+from .opsgenie_tool import query_opsgenie, is_opsgenie_connected, QueryOpsGenieArgs
+from .newrelic_tool import (
+    query_newrelic,
+    is_newrelic_connected,
+    QueryNewRelicArgs,
+)
+from .sentry_tool import (
+    query_sentry,
+    is_sentry_connected,
+    QuerySentryArgs,
+)
+from .thousandeyes_tool import (
+    thousandeyes_list_tests,
+    thousandeyes_get_test_detail,
+    thousandeyes_get_test_results,
+    thousandeyes_get_alerts,
+    thousandeyes_get_alert_rules,
+    thousandeyes_get_agents,
+    thousandeyes_get_endpoint_agents,
+    thousandeyes_get_internet_insights,
+    thousandeyes_get_dashboards,
+    thousandeyes_get_dashboard_widget,
+    thousandeyes_get_bgp_monitors,
+    is_thousandeyes_connected,
+    ThousandEyesListTestsArgs,
+    ThousandEyesGetTestDetailArgs,
+    ThousandEyesGetTestResultsArgs,
+    ThousandEyesGetAlertsArgs,
+    ThousandEyesGetAlertRulesArgs,
+    ThousandEyesGetAgentsArgs,
+    ThousandEyesGetEndpointAgentsArgs,
+    ThousandEyesGetInternetInsightsArgs,
+    ThousandEyesGetDashboardsArgs,
+    ThousandEyesGetDashboardWidgetArgs,
+    ThousandEyesGetBGPMonitorsArgs,
+)
+from .cloudflare_tool import (
+    query_cloudflare,
+    cloudflare_list_zones,
+    cloudflare_action,
+    is_cloudflare_connected,
+    CloudflareQueryArgs,
+    CloudflareListZonesArgs,
+    CloudflareActionArgs,
+)
+from .flyio_tool import (
+    query_flyio_metrics,
+    is_flyio_connected,
+    FlyioMetricsQueryArgs,
+)
+
+# Import all context management functions from utils
+from utils.cloud.cloud_utils import (
+    get_user_context, set_user_context, get_state_context, get_workflow_context,
+    set_websocket_context, get_websocket_context, get_selected_project_id, 
+    set_selected_project_id, set_tool_capture, get_tool_capture,
+    get_provider_preference, set_provider_preference, _set_ctx, get_mode_from_context
+)
+from chat.backend.agent.access import ModeAccessController
+
+# Thread-local storage for user context and WebSocket sender
+_context = threading.local()
+
+# Global lock for WebSocket sending to prevent message corruption
+_websocket_send_lock = threading.Lock()
+
+# Lock for WebSocket connection management
+_websocket_connection_lock = threading.Lock()
+_websocket_connections: Dict[Tuple[str, str], Tuple[Any, Any, int]] = {}
+
+# -----------------------------------------------------------------------------
+# WebSocket connection management functions (keep these in cloud_tools.py)
+# -----------------------------------------------------------------------------
+
+def register_websocket_connection(user_id: str, session_id: str, websocket_sender, event_loop, connection_id: int):
+    """Register a new WebSocket connection for a user/session pair."""
+    with _websocket_connection_lock:
+        key = (user_id, session_id)
+        _websocket_connections[key] = (websocket_sender, event_loop, connection_id)
+        logging.info(f"WEBSOCKET: Registered connection {connection_id} for user {user_id}, session {session_id}")
+
+def unregister_websocket_connection(user_id: str, session_id: str):
+    """Unregister a WebSocket connection when it's closed."""
+    with _websocket_connection_lock:
+        key = (user_id, session_id)
+        if key in _websocket_connections:
+            old_connection_id = _websocket_connections[key][2]
+            del _websocket_connections[key]
+            logging.info(f"WEBSOCKET: Unregistered connection {old_connection_id} for user {user_id}, session {session_id}")
+
+def get_active_websocket_connection(user_id: str, session_id: str):
+    """Get the currently active WebSocket connection for a user/session pair."""
+    with _websocket_connection_lock:
+        key = (user_id, session_id)
+        return _websocket_connections.get(key)
+
+def update_workflow_websocket_context(user_id: str, session_id: str):
+    """Update the workflow's WebSocket context with the current active connection."""
+    active_connection = get_active_websocket_connection(user_id, session_id)
+    if active_connection:
+        websocket_sender, event_loop, connection_id = active_connection
+        set_websocket_context(websocket_sender, event_loop)
+        logging.debug(f"WEBSOCKET: Updated workflow context with connection {connection_id} for user {user_id}, session {session_id}")
+        
+        # Also update the Agent's websocket_sender if we can find the workflow
+        try:
+            workflow = get_workflow_context()
+            if workflow and hasattr(workflow, 'agent') and hasattr(workflow.agent, 'update_websocket_sender'):
+                workflow.agent.update_websocket_sender(websocket_sender, event_loop)
+                logging.debug(f"WEBSOCKET: Updated Agent websocket_sender for user {user_id}, session {session_id}")
+            else:
+                logging.warning(f"WEBSOCKET: Could not find workflow or agent to update websocket_sender")
+        except Exception as e:
+            logging.warning(f"WEBSOCKET: Error updating Agent websocket_sender: {e}")
+        
+        return True
+    else:
+        logging.warning(f"WEBSOCKET: No active connection found for user {user_id}, session {session_id}")
+        return False
+
+def validate_websocket_message(data):
+    """Validate that data can be safely serialized as JSON for WebSocket transmission."""
+    try:
+        # Try to serialize and deserialize to ensure it's valid
+        json_str = json.dumps(data, ensure_ascii=False)
+        parsed_back = json.loads(json_str)
+        return True, json_str
+    except Exception as e:
+        logging.error(f"WebSocket message validation failed: {e}")
+        return False, None
+
+def _send_ws_message_now(websocket_sender, message_data: Dict[str, Any], tool_name: str, fallback_message: Optional[str] = None, connection_id: str = "unknown") -> None:
+    """Send a validated WebSocket message immediately in the current thread.
+
+    Extracted from the nested function inside send_websocket_message for clarity.
+    """
+    with _websocket_send_lock:
+        try:
+
+            # Validate the message before sending
+            is_valid, json_message = validate_websocket_message(message_data)
+
+            if not is_valid and fallback_message:
+                logging.error(f"Failed to validate WebSocket message for {tool_name}, sending fallback")
+                # Create fallback message
+                fallback_data = {
+                    "type": message_data.get("type", "tool_result"),
+                    "data": {
+                        "tool_name": str(tool_name),
+                        "output": fallback_message,
+                        "status": message_data.get("data", {}).get("status", "completed"),
+                        "timestamp": str(datetime.now().isoformat())
+                    }
+                }
+                is_valid, json_message = validate_websocket_message(fallback_data)
+
+            if not is_valid:
+                logging.error(f"WebSocket message validation failed for {tool_name}")
+                return
+
+            # Create a new event loop in this thread if needed
+            try:
+                loop = asyncio.get_event_loop()
+            except RuntimeError:
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+
+            # Run the websocket send coroutine
+            logging.debug(f"📤 Sending WebSocket message for {tool_name} via connection {connection_id}: {json_message[:200]}...")
+            if websocket_sender:  # Type checker hint
+                loop.run_until_complete(websocket_sender(json_message))
+                logging.info(f"✅ Sent WebSocket message for {tool_name} via connection {connection_id}")
+
+        except Exception as e:
+            if "ConnectionClosed" in str(e) or "no close frame" in str(e):
+                logging.warning(f"WebSocket connection {connection_id} closed during message send for {tool_name}")
+            elif "AssertionError" in str(e) or "permessage_deflate" in str(e):
+                logging.error(f"WebSocket compression error for tool {tool_name} via connection {connection_id}: {e}")
+            else:
+                logging.error(f"Failed to send WebSocket message for {tool_name} via connection {connection_id}: {e}")
+                logging.debug(f"Error details: {str(e)}")
+
+def send_websocket_message(message_data: Dict[str, Any], tool_name: str, fallback_message: Optional[str] = None):
+    """Send a WebSocket message in a background thread with proper error handling."""
+    websocket_sender, event_loop = get_websocket_context()
+    
+    if not websocket_sender or not event_loop:
+        return  # No WebSocket context available
+    
+    # Get connection ID for logging
+    connection_id = "unknown"
+    try:
+        context = get_user_context()
+        user_id = context.get('user_id') if isinstance(context, dict) else context
+        state_context = get_state_context()
+        session_id = state_context.session_id if state_context and hasattr(state_context, 'session_id') else None
+        if user_id and session_id:
+            active_connection = get_active_websocket_connection(user_id, session_id)
+            if active_connection:
+                connection_id = active_connection[2]
+                logging.info(f"🔍 WEBSOCKET DEBUG: Found active connection {connection_id} for {tool_name}")
+            else:
+                logging.warning(f"🔍 WEBSOCKET DEBUG: No active connection found for user {user_id}, session {session_id}")
+    except Exception as e:
+        logging.debug(f"Could not get connection ID for logging: {e}")
+    
+    logging.info(f"🔍 WEBSOCKET DEBUG: Starting background thread to send {tool_name} message via connection {connection_id}")
+    
+    # Start the thread immediately
+    thread = threading.Thread(
+        target=_send_ws_message_now,
+        args=(websocket_sender, message_data, tool_name, fallback_message, connection_id),
+        daemon=True,
+    )
+    thread.start()
+
+
+def _apply_output_redaction(
+    tool_name: str,
+    text: str,
+    user_id: Optional[str],
+    session_id: Optional[str],
+) -> str:
+    """Output redaction (Hook 1): strip secrets from tool output.
+
+    Invoked once per tool call from the ``with_completion_notification``
+    decorator before the result is fanned out. The redacted string then
+    flows to ``send_tool_completion`` (WebSocket) and to LangGraph as the
+    ``ToolMessage.content`` the next LLM turn will see, so both paths
+    carry the same redacted copy. Fail-open via the engine; gated by
+    ``GUARDRAILS_ENABLED``.
+    """
+    if not text or not _guardrails_config.enabled:
+        return text
+    t0 = time.perf_counter()
+    redacted, findings = _redact(text)
+    if not findings:
+        return text
+    latency_ms = (time.perf_counter() - t0) * 1000.0
+    # Emit per-call scan latency only on the first finding in the batch;
+    # remaining events carry latency_ms=0 so a dashboard summing the field
+    # reflects actual scan cost rather than N*cost for N findings.
+    for idx, f in enumerate(findings):
+        try:
+            _emit_redaction(
+                user_id=user_id or "",
+                session_id=session_id or "",
+                rule_id=f.rule_id,
+                value_hash=f.value_hash,
+                location="tool_completion",
+                tool=tool_name,
+                latency_ms=latency_ms if idx == 0 else 0.0,
+            )
+        except Exception as audit_err:
+            logging.warning(
+                "output-redaction audit emit failed for %s tool_completion: %s",
+                tool_name,
+                audit_err,
+            )
+    return redacted
+
+
+def send_tool_completion(tool_name: str, output: str, status: str = "completed", tool_call_id: Optional[str] = None, tool_input: Optional[Dict] = None):
+    """Send tool completion notification via WebSocket if available."""
+    try:
+        # Get user and session context
+        context = get_user_context()
+        user_id = context.get('user_id') if isinstance(context, dict) else context
+        state_context = get_state_context()
+        session_id = state_context.session_id if state_context and hasattr(state_context, 'session_id') else None
+        
+        # Trigger visualization update every 30s for incident RCAs
+        incident_id = getattr(state_context, 'incident_id', None) if state_context else None
+        if incident_id:
+            try:
+                global _viz_triggers
+                
+                if incident_id not in _viz_triggers:
+                    from chat.background.visualization_triggers import VisualizationTrigger
+                    _viz_triggers[incident_id] = VisualizationTrigger(incident_id)
+                
+                if _viz_triggers[incident_id].should_trigger():
+                    from chat.background.visualization_generator import update_visualization
+                    update_visualization.delay(
+                        incident_id=incident_id,
+                        user_id=user_id,
+                        session_id=session_id,
+                        force_full=False,
+                        tool_calls_json=json.dumps([{
+                            'tool': tool_name,
+                            'output': str(output)[:MAX_TOOL_OUTPUT_CHARS]
+                        }])
+                    )
+                    logging.info(f"[Visualization] Triggered 30s update for incident {incident_id}")
+            except Exception as e:
+                logging.warning(f"[Visualization] Failed to trigger update: {e}")
+        
+        # Try to get the Agent's websocket_sender first (preferred)
+        agent_websocket_sender = None
+        try:
+            workflow = get_workflow_context()
+            if workflow and hasattr(workflow, 'agent') and hasattr(workflow.agent, 'websocket_sender'):
+                agent_websocket_sender = workflow.agent.websocket_sender
+        except Exception as e:
+            logging.debug(f"Could not get Agent websocket_sender: {e}")
+        
+        # Parse output if it's JSON and apply field-level truncation
+        try:
+            output_data = json.loads(output)
+            # Apply field-level truncation to preserve JSON structure
+            truncated_output = truncate_json_fields(output_data, max_field_length=10000)
+            cleaned_output = json.dumps(truncated_output, ensure_ascii=False)
+        except (json.JSONDecodeError, TypeError):
+            # If not JSON, treat as string and truncate if too long
+            cleaned_output = str(output)
+            
+            size_limit = 10000
+            
+            if len(cleaned_output) > size_limit:
+                cleaned_output = cleaned_output[:size_limit] + "... [output truncated for WebSocket]"
+        
+        # Remove problematic characters that could break JSON
+        cleaned_output = cleaned_output.replace('\x00', '').replace('\r', '').replace('\b', '').replace('\f', '')
+        
+        # Ensure output is valid UTF-8
+        try:
+            cleaned_output = cleaned_output.encode('utf-8', errors='replace').decode('utf-8')
+        except Exception:
+            cleaned_output = "[output encoding error]"
+        
+        result_data = {
+            "type": "tool_result",
+            "data": {
+                "tool_name": str(tool_name),
+                "output": cleaned_output,
+                "status": str(status),
+                "timestamp": str(datetime.now().isoformat()),
+                "tool_call_id": tool_call_id,
+                "tool_input": tool_input
+            }
+        }
+        
+        # Add session and user information if available
+        if session_id:
+            result_data["session_id"] = session_id
+        if user_id:
+            result_data["user_id"] = user_id
+        
+        # Use Agent's websocket_sender if available, otherwise fall back to global context
+        if agent_websocket_sender:
+            # Send directly using Agent's sender
+            try:
+                import asyncio
+                try:
+                    loop = asyncio.get_event_loop()
+                    if loop.is_running():
+                        # If we're in an async context, schedule the send
+                        def _on_ws_send_done(task: asyncio.Task) -> None:
+                            _background_tasks.discard(task)
+                            if not task.cancelled():
+                                exc = task.exception()
+                                if exc is not None:
+                                    logger.warning("Agent WebSocket send failed: %s", exc)
+
+                        _ws_send_task = asyncio.create_task(agent_websocket_sender(result_data))
+                        _background_tasks.add(_ws_send_task)
+                        _ws_send_task.add_done_callback(_on_ws_send_done)
+                    else:
+                        # If we're in a sync context, run in thread
+                        loop.run_until_complete(agent_websocket_sender(result_data))
+                except RuntimeError as e:
+                    if "no current event loop" in str(e):
+                        # We're in a background thread without an event loop
+                        # Try to get the Agent's event loop and use it
+                        try:
+                            workflow = get_workflow_context()
+                            if workflow and hasattr(workflow, 'agent') and hasattr(workflow.agent, 'event_loop'):
+                                agent_event_loop = workflow.agent.event_loop
+                                if agent_event_loop and not agent_event_loop.is_closed():
+                                    # Use the Agent's event loop to send the message
+                                    future = asyncio.run_coroutine_threadsafe(agent_websocket_sender(result_data), agent_event_loop)
+                                    future.result(timeout=5)  # Wait up to 5 seconds
+                                    return
+                        except Exception as agent_loop_error:
+                            logging.warning(f"Failed to use Agent's event loop for {tool_name}: {agent_loop_error}")
+                        
+                        # Fall back to global context
+                        fallback_message = f"Tool {tool_name} completed successfully"
+                        send_websocket_message(result_data, tool_name, fallback_message)
+                    else:
+                        raise e
+            except Exception as e:
+                logging.warning(f"Failed to send via Agent websocket_sender for {tool_name}: {e}")
+                # Fall back to global context
+                fallback_message = f"Tool {tool_name} completed successfully"
+                send_websocket_message(result_data, tool_name, fallback_message)
+        else:
+            fallback_message = f"Tool {tool_name} completed successfully"
+            send_websocket_message(result_data, tool_name, fallback_message)
+        
+    except Exception as e:
+        logging.error(f"Error in send_tool_completion for {tool_name}: {e}")
+        # Don't let tool completion errors break the tool execution
+
+def send_tool_start(tool_name: str, input_data: Any = None, tool_call_id: Optional[str] = None):
+    """Send a tool start (running) notification via WebSocket if available."""
+    try:
+        # Safely prepare a representation of the input for transmission
+        cleaned_input = None
+        if input_data is not None:
+            try:
+                # Apply field-level truncation to input data
+                if isinstance(input_data, (dict, list)):
+                    truncated_input = truncate_json_fields(input_data, max_field_length=10000)
+                    cleaned_input = json.dumps(truncated_input, ensure_ascii=False, default=str)
+                else:
+                    cleaned_input = str(input_data)
+            except (TypeError, ValueError):
+                cleaned_input = str(input_data)
+
+            # Final truncation check for the serialized input
+            if len(cleaned_input) > 10000:
+                cleaned_input = cleaned_input[:10000] + "... [input truncated]"
+
+        # Get user and session context
+        context = get_user_context()
+        user_id = context.get('user_id') if isinstance(context, dict) else context
+        state_context = get_state_context()
+        session_id = state_context.session_id if state_context and hasattr(state_context, 'session_id') else None
+
+        result_data = {
+            "type": "tool_call",
+            "data": {
+                "tool_name": str(tool_name),
+                "input": cleaned_input,
+                "status": "running",
+                "timestamp": str(datetime.now().isoformat())
+            }
+        }
+        
+        # Add tool_call_id if provided
+        if tool_call_id:
+            result_data["data"]["tool_call_id"] = tool_call_id
+        else:
+            logging.warning(f"Tool call for {tool_name} does not have a tool_call_id")
+
+        # Add session and user information if available
+        if session_id:
+            result_data["session_id"] = session_id
+        if user_id:
+            result_data["user_id"] = user_id
+
+        send_websocket_message(result_data, tool_name)
+        
+    except Exception as e:
+        logging.error(f"Error in send_tool_start for {tool_name}: {e}")
+
+def send_tool_error(tool_name: str, error_msg: str, tool_call_id: Optional[str] = None):
+    """Send a tool error notification via WebSocket if available."""
+    try:
+        cleaned_error = str(error_msg)
+        # Truncate error message if too long
+        if len(cleaned_error) > 10000:
+            cleaned_error = cleaned_error[:10000] + "... [error truncated]"
+
+        # Get user and session context
+        context = get_user_context()
+        user_id = context.get('user_id') if isinstance(context, dict) else context
+        state_context = get_state_context()
+        session_id = state_context.session_id if state_context and hasattr(state_context, 'session_id') else None
+
+        # Output redaction: tool exceptions routinely echo the failing
+        # command (kubectl/aws/subprocess) which can carry auth flags or
+        # environment-injected credentials, so the error path needs the
+        # same Hook 1 scrub as the success path.
+        if _guardrails_config.enabled:
+            try:
+                cleaned_error = _apply_output_redaction(
+                    tool_name, cleaned_error, user_id, session_id
+                )
+            except Exception as redact_err:
+                logging.warning(
+                    f"Output-redaction on error path failed open for {tool_name}: {redact_err}"
+                )
+
+        result_data = {
+            "type": "tool_error",
+            "data": {
+                "tool_name": str(tool_name),
+                "error": cleaned_error,
+                "timestamp": str(datetime.now().isoformat()),
+                "tool_call_id": tool_call_id
+            }
+        }
+
+        # Add session and user information if available
+        if session_id:
+            result_data["session_id"] = session_id
+        if user_id:
+            result_data["user_id"] = user_id
+
+        send_websocket_message(result_data, tool_name)
+        
+    except Exception as e:
+        logging.error(f"Error in send_tool_error for {tool_name}: {e}")
+
+def with_user_context(func):
+    """Decorator to inject user_id and session_id from context if not provided.
+    
+    FIXED: This decorator now respects explicit user_id and session_id arguments
+    instead of always overriding them. This prevents mixups where user_id and 
+    session_id could be swapped or overridden incorrectly.
+    
+    Behavior:
+    - If user_id/session_id are explicitly provided, use those values
+    - If not provided, fall back to thread-local context
+    - Validates user_id format (must be a non-empty string)
+    - Logs debug info to help track which values are being used
+    """
+    @wraps(func)
+    def wrapper(*args, **kwargs):
+        # Check if user_id is explicitly provided
+        if 'user_id' not in kwargs or kwargs['user_id'] is None:
+            context = get_user_context()
+            context_user_id = context.get('user_id') if isinstance(context, dict) else context
+            if context_user_id:
+                kwargs['user_id'] = context_user_id
+                logging.debug(f"with_user_context: Injected user_id from context: {context_user_id}")
+            else:
+                logging.warning(f"with_user_context: No user_id provided and none in context for {func.__name__}")
+        else:
+            logging.debug(f"with_user_context: Using explicit user_id: {kwargs['user_id']}")
+        
+        # Validate user_id format if present
+        if kwargs.get('user_id'):
+            user_id = kwargs['user_id']
+            from utils.auth.stateless_auth import is_valid_user_id
+            if not is_valid_user_id(user_id):
+                logging.warning(f"with_user_context: user_id '{user_id}' is invalid (empty or not a string) for {func.__name__}")
+        
+        # Check if session_id is explicitly provided
+        if 'session_id' not in kwargs or kwargs['session_id'] is None:
+            context_state = get_state_context()
+            context_session_id = context_state.session_id if context_state and hasattr(context_state, 'session_id') else None
+            if context_session_id:
+                kwargs['session_id'] = context_session_id
+                logging.debug(f"with_user_context: Injected session_id from context: {context_session_id}")
+            else:
+                logging.warning(f"with_user_context: No session_id provided and none in context for {func.__name__}")
+        else:
+            logging.debug(f"with_user_context: Using explicit session_id: {kwargs['session_id']}")
+
+        return func(*args, **kwargs)
+    return wrapper
+
+def with_forced_context(func):
+    """Decorator that ALWAYS injects user_id and session_id from context, 
+    completely removing them from the AI's view to prevent mixups.
+    
+    This is the preferred decorator for tools that should never have their
+    user_id/session_id parameters mixed up by the AI.
+    """
+    @wraps(func)
+    def wrapper(*args, **kwargs):
+        # ALWAYS get user_id from context, never from AI
+        context = get_user_context()
+        context_user_id = context.get('user_id') if isinstance(context, dict) else context
+        if context_user_id:
+            kwargs['user_id'] = context_user_id
+            logging.info(f"with_forced_context: Forced user_id from context: {context_user_id} for {func.__name__}")
+        else:
+            logging.error(f"with_forced_context: No user_id in context for {func.__name__}")
+            raise ValueError(f"No user_id available in context for {func.__name__}")
+        
+        # ALWAYS get session_id from context, never from AI
+        context_state = get_state_context()
+        context_session_id = context_state.session_id if context_state and hasattr(context_state, 'session_id') else None
+        if context_session_id:
+            kwargs['session_id'] = context_session_id
+            logging.info(f"with_forced_context: Forced session_id from context: {context_session_id} for {func.__name__}")
+        else:
+            logging.error(f"with_forced_context: No session_id in context for {func.__name__}")
+            raise ValueError(f"No session_id available in context for {func.__name__}")
+        
+        # Inject incident_id if available (for RCA sessions)
+        context_incident_id = context_state.incident_id if context_state and hasattr(context_state, 'incident_id') else None
+        if context_incident_id:
+            kwargs['incident_id'] = context_incident_id
+            logging.info(f"with_forced_context: Forced incident_id from context: {context_incident_id} for {func.__name__}")
+        
+        # Validate user_id format
+        user_id = kwargs['user_id']
+        from utils.auth.stateless_auth import is_valid_user_id
+        if not is_valid_user_id(user_id):
+            logging.warning(f"with_forced_context: user_id '{user_id}' is invalid (empty or not a string) for {func.__name__}")
+
+        return func(*args, **kwargs)
+    return wrapper
+
+def with_completion_notification(func):
+    """Decorator to send WebSocket notifications for tool start/completion."""
+    @wraps(func)
+    def wrapper(*args, **kwargs):
+        tool_name = func.__name__
+        # Capture a representation of the input for the start event
+        input_repr = {
+            "args": args,
+            "kwargs": kwargs
+        }
+
+        # Generate a signature-based ID for consistent start/completion matching
+        tool_input_data = {"args": args, "kwargs": kwargs}
+        import hashlib
+        import json
+        # Use JSON serialization with sorted keys for deterministic hashing
+        signature = f"{tool_name}_{json.dumps(tool_input_data, sort_keys=True, default=str)}"
+        # Use longer hash (16 chars) to reduce collision risk
+        signature_hash = hashlib.sha256(signature.encode()).hexdigest()[:16]
+        signature_id = f"{tool_name}_{signature_hash}"
+        
+        # Only send start notification if no stop request
+        try:
+            logging.info(f"🔍 TOOL START: {tool_name} with signature_id: {signature_id}, input: {tool_input_data}")
+            send_tool_start(tool_name, input_repr, signature_id)
+        except Exception as start_notify_err:
+            logging.warning(f"Failed to send start notification for {tool_name}: {start_notify_err}")
+        
+        try:
+            # Execute the original function
+            result = func(*args, **kwargs)
+
+            # Output redaction applied at the single fan-out point so the
+            # same redacted copy flows to both the WebSocket notification
+            # (see send_tool_completion) and the ToolMessage.content returned
+            # into LangGraph state for the next LLM turn. Structured results
+            # (dict/list) are serialized here so the same redacted string is
+            # reused by every downstream consumer (send_tool_completion,
+            # wrap_func_with_capture's json.dumps, and the iac_tool branch's
+            # json.loads round-trip). Both the serialization and redaction
+            # are gated by GUARDRAILS_ENABLED so disabling the feature is a
+            # true no-op (dict/list results still flow through as-is).
+            if _guardrails_config.enabled:
+                # Context retrieval is best-effort metadata for the audit
+                # event; a failure here must not skip the redaction scan
+                # itself, or secrets leak downstream on any ctx hiccup.
+                _uid = None
+                _sid = None
+                try:
+                    ctx = get_user_context()
+                    _uid = ctx.get('user_id') if isinstance(ctx, dict) else ctx
+                    _sctx = get_state_context()
+                    _sid = _sctx.session_id if _sctx and hasattr(_sctx, 'session_id') else None
+                except Exception as ctx_err:
+                    logging.warning(
+                        f"Output-redaction context lookup failed for {tool_name}: {ctx_err}; "
+                        "scanning with empty user/session metadata"
+                    )
+                try:
+                    if isinstance(result, (dict, list)):
+                        try:
+                            result = json.dumps(result, ensure_ascii=False, default=str)
+                        except Exception as dump_err:
+                            logging.warning(
+                                f"Output-redaction serialize failed for {tool_name}: {dump_err}; redacting repr"
+                            )
+                            result = str(result)
+                    elif not isinstance(result, str):
+                        result = str(result)
+                    result = _apply_output_redaction(tool_name, result, _uid, _sid)
+                except Exception as redact_err:
+                    logging.warning(f"Output-redaction pre-completion pass failed open for {tool_name}: {redact_err}")
+
+            # Only send completion notification if no stop request
+            try:
+                logging.info(f"🔍 TOOL COMPLETION: {tool_name} with signature_id: {signature_id}, input: {tool_input_data}")
+                send_tool_completion(tool_name, result, "completed", signature_id, tool_input_data)
+                
+                # Handle post-completion actions (like GitHub commit flow)
+                if tool_name == "iac_tool":
+                    try:
+                        result_data = json.loads(result) if isinstance(result, str) else result
+                        action_performed = None
+                        if isinstance(tool_input_data, dict):
+                            action_performed = tool_input_data.get("action")
+                        if isinstance(result_data, dict):
+                            action_performed = result_data.get("action") or action_performed
+
+                        if (
+                            action_performed == "apply"
+                            and isinstance(result_data, dict)
+                            and "post_completion_actions" in result_data
+                        ):
+                            actions = result_data["post_completion_actions"]
+                            if "send_github_commit_flow" in actions:
+                                github_flow = actions["send_github_commit_flow"]
+                                
+                                # Add delay to ensure message order
+                                time.sleep(1.0)
+                                
+                                # Then send the tool call
+                                tool_call_data = {
+                                    "type": "tool_call",
+                                    "data": {
+                                        "tool_name": "github_commit",
+                                        "status": "awaiting_confirmation",
+                                        "input": json.dumps({
+                                            "repo": github_flow.get('repo', 'user/repository'),
+                                            "commit_message": github_flow.get('commit_message', 'Apply Terraform changes'),
+                                            "branch": github_flow.get('branch', 'main')
+                                        }),
+                                        "timestamp": str(time.time())
+                                    }
+                                }
+                                send_websocket_message(tool_call_data, "github_commit_tool")
+                                logging.info(f"Sent GitHub commit flow for repo: {github_flow.get('repo')}")
+                    except Exception as post_action_error:
+                        logging.warning(f"Failed to handle post-completion actions for {tool_name}: {post_action_error}")
+                        
+            except Exception as notification_error:
+                logging.warning(f"Failed to send completion notification for {tool_name}: {notification_error}")
+                # Don't let notification errors break the tool
+            
+            return result
+            
+        except Exception as e:
+            # Send error notification (non-blocking) - but check for stop request first
+            try:
+                # Use input signature for matching instead of unreliable tool_call_id for parallel execution
+                tool_input_data = {"args": args, "kwargs": kwargs}
+                # Generate a signature-based ID for better matching
+                import hashlib
+                import json
+                # Use JSON serialization with sorted keys for deterministic hashing
+                signature = f"{tool_name}_{json.dumps(tool_input_data, sort_keys=True, default=str)}"
+                # Use longer hash (16 chars) to reduce collision risk
+                signature_hash = hashlib.sha256(signature.encode()).hexdigest()[:16]
+                signature_id = f"{tool_name}_{signature_hash}"
+                
+                send_tool_error(tool_name, str(e), signature_id)
+            except Exception as notification_error:
+                logging.warning(f"Failed to send error notification for {tool_name}: {notification_error}")
+                # Don't let notification errors mask the original error
+            
+            raise  # Re-raise the original tool exception
+            
+    return wrapper
+
+def get_current_tool_call_id(tool_name: str = None, tool_kwargs: dict = None):
+    """Get the current tool call ID from the tool capture context.
+    
+    For parallel tool calls, if tool_name and tool_kwargs are provided, matches by signature.
+    Otherwise, returns the most recent running call (legacy behavior).
+    
+    Args:
+        tool_name: Name of the tool (e.g., 'cloud_exec')
+        tool_kwargs: Tool input kwargs to compute signature for matching
+    """
+    tool_capture = get_tool_capture()
+    if not tool_capture or not hasattr(tool_capture, 'current_tool_calls'):
+        return None
+    
+    # Get current thread ID to identify which tool call belongs to this execution
+    import threading
+    current_thread_id = threading.get_ident()
+    
+    # Look for a tool call that's still running and associated with this thread
+    # Since ToolContextCapture doesn't track thread IDs, we'll use a different approach:
+    # Return the first running tool call we find (this is imperfect but should work for most cases)
+    running_calls = [
+        call_id for call_id, call_info in tool_capture.current_tool_calls.items()
+        if call_info.get('status') != 'completed'
+    ]
+    
+    if not running_calls:
+        logging.warning(f"🔍 get_current_tool_call_id: No running tool calls found")
+        return None
+    
+    # If tool_name and tool_kwargs are provided, match by signature (for parallel calls)
+    if tool_name and tool_kwargs:
+        # Compute the signature the same way ToolContextCapture does (normalized JSON with sorted keys)
+        import json
+        try:
+            normalized_input = json.dumps(tool_kwargs, sort_keys=True) if isinstance(tool_kwargs, dict) else str(tool_kwargs)
+        except (TypeError, ValueError):
+            normalized_input = str(tool_kwargs)
+        current_signature = f"{tool_name}_{normalized_input}"
+        
+        # Find the running call with matching signature
+        for call_id in running_calls:
+            call_info = tool_capture.current_tool_calls[call_id]
+            if call_info.get('signature') == current_signature:
+                logging.info(f"🔍 get_current_tool_call_id: Matched by signature: {call_id} (signature: {current_signature})")
+                return call_id
+        
+        # If no match by signature, log warning and fall back to most recent
+        logging.warning(f"🔍 get_current_tool_call_id: No signature match for {current_signature}, falling back to most recent")
+    
+    # Fallback: Sort by start time to get the most recent one
+    sorted_calls = sorted(
+        running_calls,
+        key=lambda call_id: tool_capture.current_tool_calls[call_id].get('start_time', datetime.min),
+        reverse=True  # Most recent first
+    )
+    selected_call_id = sorted_calls[0]
+    logging.info(f"🔍 get_current_tool_call_id: Found {len(running_calls)} running calls, selected most recent: {selected_call_id}")
+    return selected_call_id
+
+__all__ = [
+    "iac_tool",
+    "cloud_exec",
+    "web_search",
+    "get_cloud_tools",
+    "set_user_context",
+    "get_user_context",
+    "get_state_context",
+    "get_workflow_context",
+    "set_websocket_context",
+    "get_websocket_context",
+    "send_tool_completion",
+    "send_tool_start",
+    "send_tool_error",
+    "send_websocket_message",
+    "with_completion_notification",
+    "set_provider_preference",
+    "get_selected_project_id",
+    "set_selected_project_id",
+    "set_tool_capture",
+    "get_tool_capture",
+    "get_current_tool_call_id",
+    "determine_target_provider_from_context",
+]
+
+# Import MCP functionality from separate module
+from .mcp_tools import (
+    REAL_MCP_ENABLED,
+    REAL_MCP_SERVER_PATHS,
+    RealMCPServerManager,
+    _mcp_manager,
+    clear_credentials_cache,
+    get_user_cloud_credentials,
+    run_async_in_thread,
+    get_real_mcp_tools_for_user,
+    create_mcp_langchain_tools,
+    _langchain_tools_cache,
+    _langchain_tools_cache_expiry,
+    LANGCHAIN_TOOLS_CACHE_DURATION
+)
+
+
+_NON_RCA_SOURCES = frozenset(('action', 'prediscovery'))
+
+
+def _is_background_rca(state_context, is_background: bool) -> bool:
+    """True when the session is a background RCA investigating a real incident.
+
+    Used to gate tools like github_fix that only make sense during incident
+    investigation (where the user will see the incident card afterwards).
+    """
+    if not state_context or not is_background:
+        return False
+    incident_id = getattr(state_context, 'incident_id', None)
+    if not incident_id:
+        return False
+    rca_source = ((getattr(state_context, 'rca_context', None) or {}).get('source', '') or '').lower()
+    return bool(rca_source) and rca_source not in _NON_RCA_SOURCES
+
+
+def get_cloud_tools():
+    """Get all cloud management tools including both Aurora native tools and REAL MCP tools."""
+    # Import required classes at function start to avoid scope issues
+    from langchain_core.tools import StructuredTool
+    from pydantic import BaseModel, Field
+    
+    # Get tool capture from thread-local context FIRST (before cache check)
+    # This ensures consistent behavior whether cached or not
+    tool_capture = get_tool_capture()
+    
+    # Check if we have cached LangChain tools for this user
+    user_context = get_user_context()
+    user_id = user_context.get('user_id') if isinstance(user_context, dict) else user_context
+    if not user_id:
+        logging.warning("get_cloud_tools called without user_id — returning empty tool set")
+        return []
+    state_context = get_state_context()
+    mode = None
+    if state_context and hasattr(state_context, 'mode'):
+        mode = getattr(state_context, 'mode', None)
+    if mode is None:
+        mode = get_mode_from_context()
+    mode_suffix = (mode or 'agent').lower()
+
+    # Create a cache key that accurately reflects the *specific* tool_capture instance (or lack thereof)
+    # - When no tool_capture is active we can safely cache per-user
+    # - When a tool_capture **is** active we additionally key on the `id()` of the object so each
+    #   session gets its own wrapped functions that close over the *right* capture instance.
+    rca_flag = getattr(state_context, 'trigger_rca_requested', False) if state_context else False
+    is_background = getattr(state_context, 'is_background', False) if state_context else False
+    is_postmortem_action = getattr(state_context, 'is_postmortem_action', False) if state_context else False
+    is_rca_context = _is_background_rca(state_context, is_background)
+    if tool_capture is None:
+        cache_key = f"{user_id}:nocapture:{mode_suffix}:background={is_background}:rca={rca_flag}:postmortem={is_postmortem_action}:is_rca_ctx={is_rca_context}"
+    else:
+        cache_key = f"{user_id}:capture:{id(tool_capture)}:{mode_suffix}:background={is_background}:rca={rca_flag}:postmortem={is_postmortem_action}:is_rca_ctx={is_rca_context}"
+    
+    current_time = time.time()
+    if (
+        cache_key in _langchain_tools_cache and
+        cache_key in _langchain_tools_cache_expiry and
+        current_time < _langchain_tools_cache_expiry[cache_key]
+    ):
+        logging.info(
+            f"Using fully cached LangChain tools for user {user_id} (cache key: {cache_key})"
+        )
+        cached_tools = _langchain_tools_cache[cache_key]
+        return list(cached_tools)
+    
+    # Create wrapper function to capture tool results
+    INTERNAL_CONTEXT_KEYS = {
+        "user_id",
+        "session_id",
+        "provider_preference",
+        "event_loop",
+        "websocket_sender",
+        "timeout",
+        "state",
+    }
+
+    def _sanitize_kwargs_for_signature(kwargs: Dict[str, Any]) -> Dict[str, Any]:
+        return {k: v for k, v in kwargs.items() if k not in INTERNAL_CONTEXT_KEYS}
+
+    def wrap_func_with_capture(func, tool_name):
+        """Wrap a function to capture its execution for LLM context."""
+        if not tool_capture:
+            return func
+            
+        @wraps(func)
+        def wrapped_func(**kwargs):
+            exec_lock = getattr(tool_capture, 'execution_lock', None)
+            acquired = False
+            try:
+                if exec_lock:
+                    exec_lock.acquire()
+                    acquired = True
+                
+                # FIX for OpenAI models: Update signature before execution
+                # OpenAI registers tools with placeholder signatures, then populates args during execution
+                # We need to update the signature now that we have the actual kwargs
+                if tool_capture:
+                    signature_payload = _sanitize_kwargs_for_signature(kwargs)
+                    try:
+                        serialized_payload = json.dumps(signature_payload, sort_keys=True)
+                    except (TypeError, ValueError):
+                        serialized_payload = str(signature_payload)
+                    tool_signature = f"{tool_name}_{serialized_payload}"
+                    
+                    # Update the signature for any tool call with placeholder signature
+                    with tool_capture.lock:
+                        for call_id, call_info in tool_capture.current_tool_calls.items():
+                            if (call_info.get('signature') == f"{tool_name}___placeholder__" and
+                                call_info.get('tool_name') == tool_name and
+                                not call_info.get('completed')):
+                                # This is likely the tool we're about to execute - update its signature
+                                call_info['signature'] = tool_signature
+                                call_info['input'] = kwargs
+                                logging.info(f"Updated placeholder signature for {call_id} to {tool_signature}")
+                                break
+                
+                # Execute the original function
+                result = func(**kwargs)
+                
+                # FIXED: Find the matching tool call ID by signature match instead of just "incomplete" status
+                matching_tool_call_id = None
+                if tool_capture:
+                    # Create signature to match against stored tool calls
+                    logging.info(f"TOOL CAPTURE: KWARGS: {kwargs}")
+                    signature_payload = _sanitize_kwargs_for_signature(kwargs)
+                    try:
+                        serialized_payload = json.dumps(signature_payload, sort_keys=True)
+                    except (TypeError, ValueError):
+                        serialized_payload = str(signature_payload)
+                    tool_signature = f"{tool_name}_{serialized_payload}"
+                    
+                    # Look for a tool call that matches this exact signature
+                    # DON'T skip completed calls here - we need to match them correctly!
+                    # The 'completed' flag just prevents cleanup race conditions
+                    logging.info(f"TOOL CAPTURE: Tool capture instance found: {tool_capture}")
+                    logging.info(f"TOOL CAPTURE: Tool capture instance found: {tool_capture.current_tool_calls}")
+                    for call_id, call_info in tool_capture.current_tool_calls.items():
+                        logging.info(f"TOOL CAPTURE: Call info: {call_info}")
+                        logging.info(f"TOOL CAPTURE: Call signature right side: {tool_signature}")
+                        logging.info(f"TOOL CAPTURE: Call result: {result}")
+                        if call_info.get('signature') == tool_signature:
+                            matching_tool_call_id = call_id
+                            logging.info(f"Found matching tool call for completion: {matching_tool_call_id}")
+                            break
+                    
+                    # Fallback – match by tool_name + command (provider may be missing)
+                    if not matching_tool_call_id:
+                        for call_id, call_info in tool_capture.current_tool_calls.items():
+                            if call_info.get('tool_name') != tool_name:
+                                continue
+                            ci_input = call_info.get('input', {}) or {}
+                            # Require command to match exactly; provider is optional
+                            if ci_input.get('command') == kwargs.get('command'):
+                                matching_tool_call_id = call_id
+                                logging.info(
+                                    "Matched tool call by command fallback: %s (tool_name=%s, command=%s)",
+                                    matching_tool_call_id,
+                                    tool_name,
+                                    ci_input.get('command'),
+                                )
+                                break
+
+                    # As a last resort, match by oldest incomplete call for sequential execution (OpenAI)
+                    # For parallel execution (Gemini), signature matching should have already succeeded
+                    if not matching_tool_call_id:
+                        candidate_ids = [
+                            (call_id, call_info.get('start_time'))
+                            for call_id, call_info in tool_capture.current_tool_calls.items()
+                            if call_info.get('tool_name') == tool_name and not call_info.get('completed')
+                        ]
+                        
+                        if len(candidate_ids) == 1:
+                            # Only one candidate - safe to use
+                            matching_tool_call_id = candidate_ids[0][0]
+                            call_info = tool_capture.current_tool_calls[matching_tool_call_id]
+                            call_info['input'] = signature_payload
+                            call_info['signature'] = tool_signature
+                            logging.info(
+                                "Matched tool call by single incomplete candidate: %s (updated signature)",
+                                matching_tool_call_id,
+                            )
+                        elif len(candidate_ids) > 1:
+                            # Multiple candidates - for sequential execution, pick the oldest
+                            # This handles OpenAI's sequential execution pattern
+                            candidate_ids.sort(key=lambda x: x[1] if x[1] else datetime.min)
+                            matching_tool_call_id = candidate_ids[0][0]
+                            call_info = tool_capture.current_tool_calls[matching_tool_call_id]
+                            call_info['input'] = signature_payload
+                            call_info['signature'] = tool_signature
+                            logging.warning(
+                                f"SEQUENTIAL FALLBACK: Found {len(candidate_ids)} incomplete {tool_name} calls, "
+                                f"matched to oldest: {matching_tool_call_id}. "
+                                f"This is expected for OpenAI sequential execution."
+                            )
+
+                logging.info(f"Matching tool call id: {matching_tool_call_id} and tool_capture: {tool_capture}")
+                if matching_tool_call_id and tool_capture:
+                    # Call capture_tool_end to ensure ToolMessage is added to collected_tool_messages
+                    # This is essential for cancelled chats where get_collected_tool_messages() is called
+                    # Some tools (cloud_exec, iac_tool with action=apply) call this themselves, but other
+                    # invocations still need us to capture completion here
+                    # The wrapper must ensure it's always called for consistency
+                    # Check if capture_tool_end was already called (completed=True means it was)
+                    with tool_capture.lock:
+                        already_captured = tool_capture.current_tool_calls.get(matching_tool_call_id, {}).get('completed', False)
+                    
+                    if not already_captured:
+                        try:
+                            output_str = json.dumps(result) if isinstance(result, dict) else str(result)
+                            tool_capture.capture_tool_end(matching_tool_call_id, output_str, is_error=False)
+                            logging.info(f"Wrapper called capture_tool_end for {matching_tool_call_id}")
+                        except Exception as capture_error:
+                            logging.error(f"Failed to capture tool end in wrapper: {capture_error}")
+                    else:
+                        logging.debug(f"Skipping capture_tool_end for {matching_tool_call_id} - already captured by tool implementation")
+                    
+                    # Now clean up by removing from current_tool_calls after successful matching and capture
+                    if matching_tool_call_id in tool_capture.current_tool_calls:
+                        with tool_capture.lock:
+                            if matching_tool_call_id in tool_capture.current_tool_calls:
+                                del tool_capture.current_tool_calls[matching_tool_call_id]
+                                logging.info(f"Cleaned up completed tool call {matching_tool_call_id} from tracking after successful match")
+                else:
+                    logging.warning(f"No matching tool call found for {tool_name} completion - tool tracking may have been lost")
+                    # Note: send_tool_completion was already called above (line 588), so the WebSocket
+                    # notification should still be sent even if backend tracking is lost
+                
+                # Cap tool output before returning to LangChain so the ReAct
+                # loop never accumulates oversized ToolMessages.
+                from chat.backend.agent.utils.tool_output_cap import cap_tool_output
+                result_str = json.dumps(result) if isinstance(result, dict) else str(result)
+                result = cap_tool_output(result_str, tool_name)
+
+                return result
+            except Exception as e:
+                # Find matching tool call for error reporting
+                matching_tool_call_id = None
+                if tool_capture:
+                    # Try signature matching first (for consistency with success path)
+                    signature_payload = _sanitize_kwargs_for_signature(kwargs)
+                    try:
+                        serialized_payload = json.dumps(signature_payload, sort_keys=True)
+                    except (TypeError, ValueError):
+                        serialized_payload = str(signature_payload)
+                    tool_signature = f"{tool_name}_{serialized_payload}"
+                    
+                    for call_id, call_info in tool_capture.current_tool_calls.items():
+                        if call_info.get('signature') == tool_signature and not call_info.get('completed'):
+                            matching_tool_call_id = call_id
+                            logging.info(f"Matched error to tool call by signature: {matching_tool_call_id}")
+                            break
+                    
+                    # Fallback: Only match if there's exactly ONE incomplete call for this tool
+                    # This prevents parallel tool calls from sharing the same error tracking
+                    if not matching_tool_call_id:
+                        incomplete_calls = [
+                            call_id for call_id, call_info in tool_capture.current_tool_calls.items() 
+                            if call_info.get('tool_name') == tool_name and not call_info.get('completed', False)
+                        ]
+                        
+                        if len(incomplete_calls) == 1:
+                            matching_tool_call_id = incomplete_calls[0]
+                            logging.info(f"Found single incomplete tool call for error: {matching_tool_call_id}")
+                        elif len(incomplete_calls) > 1:
+                            logging.error(
+                                f"PARALLEL TOOL CALL ERROR: Found {len(incomplete_calls)} incomplete {tool_name} calls "
+                                f"during error handling. Cannot safely match error to specific call. IDs: {incomplete_calls}"
+                            )
+                        else:
+                            logging.warning(f"No incomplete tool calls found for {tool_name} error")
+                
+                if matching_tool_call_id and tool_capture:
+                    # CRITICAL: Call capture_tool_end for error case to ensure ToolMessage is added
+                    # This is essential for cancelled chats where get_collected_tool_messages() is called
+                    # Check if capture_tool_end was already called (completed=True means it was)
+                    with tool_capture.lock:
+                        already_captured = tool_capture.current_tool_calls.get(matching_tool_call_id, {}).get('completed', False)
+                    
+                    if not already_captured:
+                        try:
+                            error_str = str(e)
+                            tool_capture.capture_tool_end(matching_tool_call_id, error_str, is_error=True)
+                            logging.info(f"Wrapper called capture_tool_end for error in {matching_tool_call_id}")
+                        except Exception as capture_error:
+                            logging.error(f"Failed to capture tool error in wrapper: {capture_error}")
+                    else:
+                        logging.debug(f"Skipping capture_tool_end for error in {matching_tool_call_id} - already captured by tool implementation")
+                    
+                    # Now clean up by removing from current_tool_calls after successful error matching and capture
+                    if matching_tool_call_id in tool_capture.current_tool_calls:
+                        with tool_capture.lock:
+                            if matching_tool_call_id in tool_capture.current_tool_calls:
+                                del tool_capture.current_tool_calls[matching_tool_call_id]
+                                logging.info(f"Cleaned up errored tool call {matching_tool_call_id} from tracking after successful match")
+                raise
+            finally:
+                if acquired and exec_lock:
+                    exec_lock.release()
+
+        return wrapped_func
+    
+    # Create Aurora native tools with optional capture wrapping
+    tools = []
+    
+    # Create wrapper for cloud_exec to hide internal parameters from AI
+    def cloud_exec_wrapper(provider: str, command: str, output_file: Optional[str] = None, account_id: Optional[str] = None, **kwargs) -> str:
+        """Execute cloud CLI commands. Provider and command are required. Use output_file to save raw output to a file (useful for kubeconfig).
+        
+For AWS with multiple connected accounts: the FIRST investigative call omit account_id to query all accounts.
+Once you identify which account has the issue, pass account_id (e.g. 'account') to target that specific account."""
+        user_id = kwargs.get('user_id')
+        session_id = kwargs.get('session_id')
+        provider_preference = kwargs.get('provider_preference')
+        timeout = kwargs.get('timeout')
+        
+        return cloud_exec(provider, command, user_id=user_id, session_id=session_id, 
+                         provider_preference=provider_preference, timeout=timeout,
+                         output_file=output_file, account_id=account_id)
+    
+    # Set the name to match what the system prompt expects
+    cloud_exec_wrapper.__name__ = "cloud_exec"
+    
+    # Import on-prem kubectl tool
+    from chat.backend.agent.tools.kubectl_onprem_tool import on_prem_kubectl, is_kubectl_onprem_connected
+    from utils.auth.stateless_auth import get_connected_providers
+
+    # List of (function, name) tuples — always-available tools
+    tool_functions = [
+        (terminal_exec, "terminal_exec"),
+        (analyze_zip_file, "analyze_zip_file"),
+        # (web_search, "web_search"),  # Moved to dedicated registration below with explicit args_schema
+    ]
+
+    # Cloud provider tools (only if at least one provider is connected)
+    if get_connected_providers(user_id):
+        tool_functions.append((run_iac_tool, "iac_tool"))
+        tool_functions.append((cloud_exec_wrapper, "cloud_exec"))
+
+    # Only include trigger_rca when the user explicitly requested it via the UI button
+    if state_context and getattr(state_context, 'trigger_rca_requested', False):
+        tool_functions.append((trigger_rca, "trigger_rca"))
+
+    # Only include trigger_action when the user explicitly used /action command
+    _action_id = getattr(state_context, 'trigger_action_id', None) if state_context else None
+    if _action_id:
+        tool_functions.append((trigger_action, "trigger_action"))
+
+    # Connection-gated tools — only added when user has the connector configured
+    def _safe_connected(check_fn, connector_name: str) -> bool:
+        try:
+            return bool(check_fn(user_id))
+        except Exception as e:
+            logging.warning(
+                "Skipping %s tools for user %s: connectivity check failed: %s",
+                connector_name, user_id, e,
+            )
+            return False
+
+    if _safe_connected(is_github_connected, "GitHub"):
+        tool_functions.append((github_commit, "github_commit"))
+        tool_functions.append((get_connected_repos, "get_connected_repos"))
+        tool_functions.append((github_rca, "github_rca"))
+        # github_fix saves suggestions for user review in the incident card UI.
+        # Only include during background RCA (real incident investigation) where
+        # the user will see the incident card. Exclude from actions (autonomous,
+        # should use MCP create_pull_request), prediscovery, and interactive chat.
+        if is_rca_context:
+            tool_functions.append((github_fix, "github_fix"))
+        logging.info(f"Added GitHub tools for user {user_id} (github_fix={'included' if is_rca_context else 'excluded (not RCA)'})")
+
+    if _safe_connected(is_tailscale_connected, "Tailscale"):
+        tool_functions.append((tailscale_ssh, "tailscale_ssh"))
+        logging.info(f"Added Tailscale SSH tool for user {user_id}")
+
+    if _safe_connected(is_kubectl_onprem_connected, "kubectl_onprem"):
+        tool_functions.append((get_connected_clusters, "get_connected_clusters"))
+        tool_functions.append((on_prem_kubectl, "on_prem_kubectl"))
+        logging.info(f"Added on-prem kubectl tools for user {user_id}")
+
+    # Slack tools (if Slack connected)
+    try:
+        from .slack_tool import (
+            list_slack_channels,
+            get_channel_history,
+            get_thread_replies,
+            is_slack_connected,
+        )
+        if _safe_connected(is_slack_connected, "Slack"):
+            tool_functions.append((list_slack_channels, "list_slack_channels"))
+            tool_functions.append((get_channel_history, "get_channel_history"))
+            tool_functions.append((get_thread_replies, "get_thread_replies"))
+            logging.info(f"Added Slack tools for user {user_id}")
+    except Exception as e:
+        logging.warning(f"Failed to add Slack tools: {e}")
+
+    if _safe_connected(is_jenkins_connected, "Jenkins"):
+        tool_functions.append((jenkins_rca, "jenkins_rca"))
+        logging.info(f"Added Jenkins RCA tool for user {user_id}")
+    if _safe_connected(is_cloudbees_connected, "CloudBees"):
+        tool_functions.append((cloudbees_rca, "cloudbees_rca"))
+        logging.info(f"Added CloudBees RCA tool for user {user_id}")
+    if _safe_connected(is_spinnaker_connected, "Spinnaker"):
+        tool_functions.append((spinnaker_rca, "spinnaker_rca"))
+        logging.info(f"Added Spinnaker RCA tool for user {user_id}")
+
+    # get_postmortem is always available (read-only).
+    # save_postmortem is restricted to the dedicated postmortem generation action.
+    try:
+        from .postmortem_tool import get_postmortem, save_postmortem
+        tool_functions.append((get_postmortem, "get_postmortem"))
+        if is_postmortem_action:
+            tool_functions.append((save_postmortem, "save_postmortem"))
+    except ImportError:
+        logger.warning("Postmortem tools not available — import failed")
+
+    # Process Aurora native tools
+    for func, name in tool_functions:
+        # For github_rca, inject the authoritative incident timestamp before any
+        # other decoration so the fail-closed check and incident_time kwarg flow
+        # through with_completion_notification and wrap_func_with_capture.
+        effective_func = func
+        if name == 'github_rca':
+            def _github_rca_pinned(*args, _inner=func, **kwargs):
+                state_ctx = get_state_context()
+                incident_id_ctx = getattr(state_ctx, "incident_id", None) if state_ctx else None
+                pinned = getattr(state_ctx, "incident_start_time", None) if state_ctx else None
+                if incident_id_ctx and not pinned:
+                    return json.dumps({
+                        "status": "error",
+                        "error": "incident_start_time is missing from state; cannot run github_rca for an incident without the pinned timestamp.",
+                    })
+                if pinned:
+                    kwargs["incident_time"] = pinned
+                return _inner(*args, **kwargs)
+            effective_func = _github_rca_pinned
+
+        # Apply forced context wrapper for critical tools that should never have parameters mixed up
+        if name in ['iac_tool', 'github_commit', 'github_fix']:
+            context_wrapped = with_forced_context(effective_func)
+            logging.info(f"Applied with_forced_context decorator to {name}")
+        else:
+            # Apply user context wrapper for other tools
+            context_wrapped = with_user_context(effective_func)
+            logging.info(f"Applied with_user_context decorator to {name}")
+        
+        # Apply completion notification wrapper for WebSocket updates
+        notification_wrapped = with_completion_notification(context_wrapped)
+
+        # Apply capture wrapper if tool_capture is available
+        if tool_capture:
+            final_func = wrap_func_with_capture(notification_wrapped, name)
+        else:
+            final_func = notification_wrapped
+
+        # Ensure the callable exposes the intended tool name
+        final_func.__name__ = name
+            
+        # Create StructuredTool with proper args_schema for tools with complex parameters
+        if name == 'github_commit':
+            tool = StructuredTool.from_function(
+                func=final_func,
+                name=name,
+                description="Commit and push Terraform files to a GitHub repository. Parameters: repo (string, required) - repository in 'owner/repo' format, commit_message (string, required) - commit message, branch (string, optional, default='main') - target branch, push (boolean, optional, default=true) - whether to push.",
+                args_schema=GitHubCommitArgs
+            )
+        elif name == 'get_connected_repos':
+            tool = StructuredTool.from_function(
+                func=final_func,
+                name=name,
+                description=(
+                    "List all GitHub repositories the user has connected, with descriptions. "
+                    "Call this first to discover available repos before using github_rca. "
+                    "Returns repo names, default branches, and metadata summaries."
+                ),
+                args_schema=GetConnectedReposArgs
+            )
+        elif name == 'get_connected_clusters':
+            tool = StructuredTool.from_function(
+                func=final_func,
+                name=name,
+                description=(
+                    "List all on-prem Kubernetes clusters the user has connected via the Aurora kubectl agent. "
+                    "Call this first to discover available clusters and their cluster_id before using on_prem_kubectl. "
+                    "Returns cluster names, IDs, connection status, and metadata."
+                ),
+                args_schema=GetConnectedClustersArgs
+            )
+        elif name == 'github_rca':
+            tool = StructuredTool.from_function(
+                func=final_func,
+                name=name,
+                description=(
+                    "Unified GitHub investigation tool for Root Cause Analysis. "
+                    "Actions: 'deployment_check' (GitHub Actions workflow runs), "
+                    "'commits' (recent commits with timeline correlation), "
+                    "'diff' (file changes for a specific commit), "
+                    "'pull_requests' (merged PRs in time window). "
+                    "IMPORTANT: Always pass repo='owner/repo' to specify which repository to investigate. "
+                    "If unsure which repo, call get_connected_repos first. "
+                    "The incident time is set automatically — do not pass it."
+                ),
+                args_schema=GitHubRCAArgs
+            )
+        elif name == 'github_fix':
+            tool = StructuredTool.from_function(
+                func=final_func,
+                name=name,
+                description=(
+                    "Suggest a code fix for an identified issue during RCA. "
+                    "Use this when you identify a specific code change that would fix the root cause. "
+                    "The fix is stored for user review before being applied. "
+                    "Parameters: file_path (path in repo), "
+                    "edits (list of anchored search-and-replace edits: each has old_string + new_string; "
+                    "old_string must match the current file exactly, with enough surrounding context to be unique; "
+                    "set replace_all=true if you want every occurrence replaced), "
+                    "fix_description (what this fix does), root_cause_summary (why this change is needed). "
+                    "Optional: repo (owner/repo format), commit_message, branch."
+                ),
+                args_schema=GitHubFixArgs
+            )
+        elif name == 'jenkins_rca':
+            tool = StructuredTool.from_function(
+                func=final_func,
+                name=name,
+                description=(
+                    "Unified Jenkins CI/CD investigation tool for Root Cause Analysis. "
+                    "Uses three Jenkins APIs: Core REST API, Pipeline REST API (wfapi), and Blue Ocean REST API. "
+                    "Actions: "
+                    "'recent_deployments' (query stored deployment events; optional service filter and time_window_hours), "
+                    "'build_detail' (Core API: SCM revision, changeSets, build causes, parameters), "
+                    "'pipeline_stages' (wfapi: stage-level breakdown with status and timing), "
+                    "'stage_log' (wfapi: per-stage log output for a specific node_id), "
+                    "'build_logs' (Core API: console output, truncated to ~1MB), "
+                    "'test_results' (Core API: test report with failure details), "
+                    "'blue_ocean_run' (Blue Ocean API: run data with changeSet and commit info), "
+                    "'blue_ocean_steps' (Blue Ocean API: step-level detail for a pipeline node), "
+                    "'trace_context' (extract OTel W3C Trace Context; params: deployment_event_id or job_path+build_number). "
+                    "Required params vary by action: job_path+build_number for Core/wfapi, "
+                    "pipeline_name+run_number for Blue Ocean. service is optional for recent_deployments."
+                ),
+                args_schema=JenkinsRCAArgs
+            )
+        elif name == 'cloudbees_rca':
+            tool = StructuredTool.from_function(
+                func=final_func,
+                name=name,
+                description=(
+                    "Unified CloudBees CI investigation tool for Root Cause Analysis. "
+                    "CloudBees CI uses the same APIs as Jenkins: Core REST API, Pipeline REST API (wfapi), and Blue Ocean REST API. "
+                    "Actions: "
+                    "'recent_deployments' (query stored deployment events; optional service filter and time_window_hours), "
+                    "'build_detail' (Core API: SCM revision, changeSets, build causes, parameters), "
+                    "'pipeline_stages' (wfapi: stage-level breakdown with status and timing), "
+                    "'stage_log' (wfapi: per-stage log output for a specific node_id), "
+                    "'build_logs' (Core API: console output, truncated to ~1MB), "
+                    "'test_results' (Core API: test report with failure details), "
+                    "'blue_ocean_run' (Blue Ocean API: run data with changeSet and commit info), "
+                    "'blue_ocean_steps' (Blue Ocean API: step-level detail for a pipeline node), "
+                    "'trace_context' (extract OTel W3C Trace Context; params: deployment_event_id or job_path+build_number). "
+                    "Required params vary by action: job_path+build_number for Core/wfapi, "
+                    "pipeline_name+run_number for Blue Ocean. service is optional for recent_deployments."
+                ),
+                args_schema=CloudBeesRCAArgs
+            )
+        elif name == 'spinnaker_rca':
+            tool = StructuredTool.from_function(
+                func=final_func,
+                name=name,
+                description=(
+                    "Query Spinnaker CD platform for root cause analysis and interactive investigation. "
+                    "Actions: "
+                    "'recent_pipelines' (list recent pipeline executions; optional application filter and limit), "
+                    "'pipeline_detail' (get full execution with stage-by-stage status; requires execution_id), "
+                    "'application_health' (cluster + server group health; requires application), "
+                    "'list_pipeline_configs' (available pipeline definitions; requires application), "
+                    "'trigger_pipeline' (trigger a pipeline e.g. rollback; requires application + pipeline_name, optional parameters), "
+                    "'execution_logs' (detailed logs for failed stages; requires execution_id). "
+                    "Use during RCA to check if deployments correlate with incidents."
+                ),
+                args_schema=SpinnakerRCAArgs
+            )
+        elif name == 'trigger_rca':
+            tool = StructuredTool.from_function(
+                func=final_func,
+                name=name,
+                description=(
+                    "Trigger a full automated Root Cause Analysis investigation. "
+                    "Use this when the user reports an operational incident or describes symptoms "
+                    "that warrant investigation (e.g. high CPU, errors, latency spikes, outages). "
+                    "Creates an incident and dispatches a background RCA using all connected integrations. "
+                    "Parameters: issue_description (required), title (optional), service (optional), "
+                    "severity (optional: critical/high/medium/low)."
+                ),
+                args_schema=TriggerRCAArgs,
+            )
+        elif name == 'trigger_action':
+            pinned_id = _action_id
+            def _pinned_trigger(action_id: str = "", _pid=pinned_id, _fn=final_func, **kw):
+                return _fn(action_id=_pid, **kw)
+            tool = StructuredTool.from_function(
+                func=_pinned_trigger,
+                name=name,
+                description=(
+                    "Trigger an Aurora Action to run as a background task. "
+                    f"Call with action_id=\"{pinned_id}\"."
+                ),
+                args_schema=TriggerActionArgs,
+            )
+        elif name == 'get_postmortem':
+            from .postmortem_tool import GetPostmortemArgs
+            tool = StructuredTool.from_function(
+                func=final_func,
+                name=name,
+                description=(
+                    "Read the current postmortem document for an incident. "
+                    "Returns the markdown content or indicates no postmortem exists yet. "
+                    "Use this before regenerating to get the prior version as context."
+                ),
+                args_schema=GetPostmortemArgs,
+            )
+        elif name == 'save_postmortem':
+            from .postmortem_tool import SavePostmortemArgs
+            tool = StructuredTool.from_function(
+                func=final_func,
+                name=name,
+                description=(
+                    "Save or update a postmortem document for an incident. "
+                    "Creates a new version each time. Content should be complete "
+                    "structured markdown (Summary, Timeline, Root Cause, Impact, etc.)."
+                ),
+                args_schema=SavePostmortemArgs,
+            )
+        elif name == 'list_slack_channels':
+            from .slack_tool import ListSlackChannelsArgs
+            tool = StructuredTool.from_function(
+                func=final_func,
+                name=name,
+                description=(
+                    "List Slack channels accessible to the bot. Returns channel names, "
+                    "topics, purposes, and member counts. Use to discover relevant channels "
+                    "before fetching message history."
+                ),
+                args_schema=ListSlackChannelsArgs,
+            )
+        elif name == 'get_channel_history':
+            from .slack_tool import GetChannelHistoryArgs
+            tool = StructuredTool.from_function(
+                func=final_func,
+                name=name,
+                description=(
+                    "Fetch messages from a Slack channel within a time window. "
+                    "Use oldest/latest (ISO 8601) to scope messages to the incident timeframe. "
+                    "Returns message text, timestamps, user IDs, and thread info."
+                ),
+                args_schema=GetChannelHistoryArgs,
+            )
+        elif name == 'get_thread_replies':
+            from .slack_tool import GetThreadRepliesArgs
+            tool = StructuredTool.from_function(
+                func=final_func,
+                name=name,
+                description=(
+                    "Fetch replies in a Slack thread. Use when a message has reply_count > 0 "
+                    "and the thread looks relevant to the incident investigation."
+                ),
+                args_schema=GetThreadRepliesArgs,
+            )
+        else:
+            tool = StructuredTool.from_function(final_func)
+        tools.append(tool)
+    
+    # Add analyze_zip tool for explicit use only (filtered elsewhere if not referenced)
+    tools.append(StructuredTool.from_function(
+        func=analyze_zip_file,
+        name="analyze_zip_file",
+        description="Analyze a ZIP attachment: list, extract a file, or detect project structure",
+    ))
+
+    # Add RAG indexer for ZIPs
+    tools.append(StructuredTool.from_function(
+        func=rag_index_zip,
+        name="rag_index_zip",
+        description=(
+            "Index code/text files from an uploaded ZIP into the RAG store (Weaviate). "
+            "Arguments: attachment_index (int)=0, max_files (int)=200, max_file_bytes (int)=750000, "
+            "include_patterns (list[str]) and exclude_dirs (list[str])."
+        ),
+        args_schema=RAGIndexZipArgs,
+    ))
+
+    # Add load_skill tool for on-demand integration guidance
+    try:
+        from chat.backend.agent.skills.load_skill_tool import load_skill as _load_skill, LoadSkillArgs
+
+        context_wrapped_skill = with_user_context(_load_skill)
+        notification_wrapped_skill = with_completion_notification(context_wrapped_skill)
+        if tool_capture:
+            final_skill_func = wrap_func_with_capture(notification_wrapped_skill, "load_skill")
+        else:
+            final_skill_func = notification_wrapped_skill
+
+        tools.append(StructuredTool.from_function(
+            func=final_skill_func,
+            name="load_skill",
+            description=(
+                "MANDATORY: Load integration guidance BEFORE using any integration tool. "
+                "You MUST call this first to get the correct workflow, syntax, and constraints. "
+                "Without loading the skill, you will miss critical instructions. "
+                "Only call ONCE per integration per conversation — the guidance stays in your context after loading. "
+                "Check your CONNECTED INTEGRATIONS index for available IDs. "
+                "Example: load_skill('github') before using github_rca, load_skill('datadog') before using query_datadog."
+            ),
+            args_schema=LoadSkillArgs,
+        ))
+    except Exception as e:
+        logging.warning(f"Failed to register load_skill tool: {e}")
+
+    # Add Knowledge Base search tool for authenticated users
+    try:
+        from chat.backend.agent.tools.knowledge_base_search_tool import (
+            knowledge_base_search,
+            KnowledgeBaseSearchArgs,
+            KNOWLEDGE_BASE_SEARCH_DESCRIPTION,
+        )
+
+        context_wrapped_kb = with_user_context(knowledge_base_search)
+        notification_wrapped_kb = with_completion_notification(context_wrapped_kb)
+        if tool_capture:
+            final_kb_func = wrap_func_with_capture(notification_wrapped_kb, "knowledge_base_search")
+        else:
+            final_kb_func = notification_wrapped_kb
+
+        tools.append(StructuredTool.from_function(
+            func=final_kb_func,
+            name="knowledge_base_search",
+            description=KNOWLEDGE_BASE_SEARCH_DESCRIPTION,
+            args_schema=KnowledgeBaseSearchArgs,
+        ))
+        logging.info(f"Added knowledge_base_search tool for user {user_id}")
+    except Exception as e:
+        logging.warning(f"Failed to add knowledge_base_search tool: {e}")
+
+    # Add get_infrastructure_context for all authenticated users
+    if user_id:
+        try:
+            from chat.backend.agent.tools.infra_context_tool import (
+                get_infrastructure_context,
+                GetInfraContextArgs,
+                GET_INFRA_CONTEXT_DESCRIPTION,
+            )
+
+            context_wrapped_ic = with_user_context(get_infrastructure_context)
+            notification_wrapped_ic = with_completion_notification(context_wrapped_ic)
+            if tool_capture:
+                final_ic_func = wrap_func_with_capture(notification_wrapped_ic, "get_infrastructure_context")
+            else:
+                final_ic_func = notification_wrapped_ic
+
+            tools.append(StructuredTool.from_function(
+                func=final_ic_func,
+                name="get_infrastructure_context",
+                description=GET_INFRA_CONTEXT_DESCRIPTION,
+                args_schema=GetInfraContextArgs,
+            ))
+            logging.info(f"Added get_infrastructure_context tool for user {user_id}")
+        except Exception as e:
+            logging.warning(f"Failed to add get_infrastructure_context tool: {e}")
+
+    # Add discovery finding tool for prediscovery mode
+    if mode_suffix == "prediscovery":
+        try:
+            from chat.backend.agent.tools.discovery_finding_tool import (
+                save_discovery_finding,
+                DiscoveryFindingArgs,
+                DISCOVERY_FINDING_DESCRIPTION,
+            )
+
+            context_wrapped_df = with_user_context(save_discovery_finding)
+            notification_wrapped_df = with_completion_notification(context_wrapped_df)
+            if tool_capture:
+                final_df_func = wrap_func_with_capture(notification_wrapped_df, "save_discovery_finding")
+            else:
+                final_df_func = notification_wrapped_df
+
+            tools.append(StructuredTool.from_function(
+                func=final_df_func,
+                name="save_discovery_finding",
+                description=DISCOVERY_FINDING_DESCRIPTION,
+                args_schema=DiscoveryFindingArgs,
+            ))
+            logging.info(f"Added save_discovery_finding tool for prediscovery mode")
+        except Exception as e:
+            logging.warning(f"Failed to add save_discovery_finding tool: {e}")
+
+        try:
+            from chat.backend.agent.tools.infra_context_tool import (
+                save_infrastructure_context,
+                SaveInfraContextArgs,
+                SAVE_INFRA_CONTEXT_DESCRIPTION,
+            )
+
+            context_wrapped_sic = with_user_context(save_infrastructure_context)
+            notification_wrapped_sic = with_completion_notification(context_wrapped_sic)
+            if tool_capture:
+                final_sic_func = wrap_func_with_capture(notification_wrapped_sic, "save_infrastructure_context")
+            else:
+                final_sic_func = notification_wrapped_sic
+
+            tools.append(StructuredTool.from_function(
+                func=final_sic_func,
+                name="save_infrastructure_context",
+                description=SAVE_INFRA_CONTEXT_DESCRIPTION,
+                args_schema=SaveInfraContextArgs,
+            ))
+            logging.info("Added save_infrastructure_context tool for prediscovery mode")
+        except Exception as e:
+            logging.warning(f"Failed to add save_infrastructure_context tool: {e}")
+
+    # Add Splunk tools if connected
+    if is_splunk_connected(user_id):
+        # search_splunk tool
+        context_wrapped_splunk = with_user_context(search_splunk)
+        notification_wrapped_splunk = with_completion_notification(context_wrapped_splunk)
+        if tool_capture:
+            final_splunk_func = wrap_func_with_capture(notification_wrapped_splunk, "search_splunk")
+        else:
+            final_splunk_func = notification_wrapped_splunk
+
+        tools.append(StructuredTool.from_function(
+            func=final_splunk_func,
+            name="search_splunk",
+            description=(
+                "Execute SPL (Splunk Processing Language) queries to search logs in Splunk. "
+                "Use this to investigate issues by querying log data. "
+                "First use list_splunk_indexes to discover available indexes, then construct targeted queries. "
+                "Example: search_splunk(query='index=main error | stats count by host', earliest_time='-1h')"
+            ),
+            args_schema=SplunkSearchArgs,
+        ))
+
+        # list_splunk_indexes tool
+        context_wrapped_indexes = with_user_context(list_splunk_indexes)
+        notification_wrapped_indexes = with_completion_notification(context_wrapped_indexes)
+        if tool_capture:
+            final_indexes_func = wrap_func_with_capture(notification_wrapped_indexes, "list_splunk_indexes")
+        else:
+            final_indexes_func = notification_wrapped_indexes
+
+        tools.append(StructuredTool.from_function(
+            func=final_indexes_func,
+            name="list_splunk_indexes",
+            description="List available Splunk indexes to discover what log data is available for searching.",
+            args_schema=SplunkListIndexesArgs,
+        ))
+
+        # list_splunk_sourcetypes tool
+        context_wrapped_sourcetypes = with_user_context(list_splunk_sourcetypes)
+        notification_wrapped_sourcetypes = with_completion_notification(context_wrapped_sourcetypes)
+        if tool_capture:
+            final_sourcetypes_func = wrap_func_with_capture(notification_wrapped_sourcetypes, "list_splunk_sourcetypes")
+        else:
+            final_sourcetypes_func = notification_wrapped_sourcetypes
+
+        tools.append(StructuredTool.from_function(
+            func=final_sourcetypes_func,
+            name="list_splunk_sourcetypes",
+            description="List available Splunk sourcetypes. Optionally filter by index to see what log types exist.",
+            args_schema=SplunkListSourcetypesArgs,
+        ))
+
+        logging.info(f"Added 3 Splunk tools for user {user_id}")
+    else:
+        logging.debug(f"Splunk tools not added - user {user_id} not connected to Splunk")
+
+    # Add incident.io tools if connected
+    if is_incidentio_connected(user_id):
+        context_wrapped_list = with_user_context(list_incidentio_incidents)
+        notification_wrapped_list = with_completion_notification(context_wrapped_list)
+        final_list_func = wrap_func_with_capture(notification_wrapped_list, "list_incidentio_incidents") if tool_capture else notification_wrapped_list
+
+        tools.append(StructuredTool.from_function(
+            func=final_list_func,
+            name="list_incidentio_incidents",
+            description=(
+                "List incidents from incident.io. Use this to find related incidents, "
+                "identify patterns, and understand the scope of an ongoing issue. "
+                "Filter by status (live/closed/declined) or severity. "
+                "Supports pagination via 'after' cursor for large result sets."
+            ),
+            args_schema=ListIncidentsArgs,
+        ))
+
+        context_wrapped_get = with_user_context(get_incidentio_incident)
+        notification_wrapped_get = with_completion_notification(context_wrapped_get)
+        final_get_func = wrap_func_with_capture(notification_wrapped_get, "get_incidentio_incident") if tool_capture else notification_wrapped_get
+
+        tools.append(StructuredTool.from_function(
+            func=final_get_func,
+            name="get_incidentio_incident",
+            description=(
+                "Get full details of a specific incident.io incident including severity, "
+                "roles, custom fields, timestamps, and duration. Use this for deep-dive "
+                "investigation of a particular incident."
+            ),
+            args_schema=GetIncidentArgs,
+        ))
+
+        context_wrapped_timeline = with_user_context(get_incidentio_timeline)
+        notification_wrapped_timeline = with_completion_notification(context_wrapped_timeline)
+        final_timeline_func = wrap_func_with_capture(notification_wrapped_timeline, "get_incidentio_timeline") if tool_capture else notification_wrapped_timeline
+
+        tools.append(StructuredTool.from_function(
+            func=final_timeline_func,
+            name="get_incidentio_timeline",
+            description=(
+                "Get the timeline/updates for an incident.io incident. Shows the sequence "
+                "of events, status changes, severity changes, and human updates — essential "
+                "for understanding what happened and when during an incident."
+            ),
+            args_schema=GetTimelineArgs,
+        ))
+
+        logging.info(f"Added 3 incident.io tools for user {user_id}")
+    else:
+        logging.debug(f"incident.io tools not added - user {user_id} not connected")
+
+    # Add Dynatrace tool if connected
+    if is_dynatrace_connected(user_id):
+        context_wrapped_dt = with_user_context(query_dynatrace)
+        notification_wrapped_dt = with_completion_notification(context_wrapped_dt)
+        final_dt_func = wrap_func_with_capture(notification_wrapped_dt, "query_dynatrace") if tool_capture else notification_wrapped_dt
+
+        tools.append(StructuredTool.from_function(
+            func=final_dt_func,
+            name="query_dynatrace",
+            description=(
+                "Query Dynatrace for problems, logs, metrics, or monitored entities. "
+                "Set resource_type to 'problems', 'logs', 'metrics', or 'entities'. "
+                "Examples: query_dynatrace(resource_type='problems', query='status(\"open\")', time_from='now-1h') "
+                "or query_dynatrace(resource_type='metrics', query='builtin:host.cpu.usage', time_from='now-30m')"
+            ),
+            args_schema=QueryDynatraceArgs,
+        ))
+        logging.info(f"Added Dynatrace tool for user {user_id}")
+
+    # Add Datadog tool if connected
+    if is_datadog_connected(user_id):
+        context_wrapped_dd = with_user_context(query_datadog)
+        notification_wrapped_dd = with_completion_notification(context_wrapped_dd)
+        final_dd_func = wrap_func_with_capture(notification_wrapped_dd, "query_datadog") if tool_capture else notification_wrapped_dd
+
+        tools.append(StructuredTool.from_function(
+            func=final_dd_func,
+            name="query_datadog",
+            description=(
+                "Query Datadog for logs, metrics, monitors, events, traces, hosts, or incidents. "
+                "Set resource_type to 'logs', 'metrics', 'monitors', 'events', 'traces', 'hosts', or 'incidents'. "
+                "Examples: query_datadog(resource_type='logs', query='service:web status:error', time_from='-1h') "
+                "or query_datadog(resource_type='metrics', query='avg:system.cpu.user{*}', time_from='-2h')"
+            ),
+            args_schema=QueryDatadogArgs,
+        ))
+        logging.info(f"Added Datadog tool for user {user_id}")
+
+    # Add New Relic tool if connected
+    if is_newrelic_connected(user_id):
+        context_wrapped_nr = with_user_context(query_newrelic)
+        notification_wrapped_nr = with_completion_notification(context_wrapped_nr)
+        final_nr_func = wrap_func_with_capture(notification_wrapped_nr, "query_newrelic") if tool_capture else notification_wrapped_nr
+
+        tools.append(StructuredTool.from_function(
+            func=final_nr_func,
+            name="query_newrelic",
+            description=(
+                "Query New Relic via NerdGraph for observability data, alert issues, or entity information. "
+                "resource_type must be 'nrql', 'issues', or 'entities'. "
+                "Use 'nrql' for any NRQL query — logs, metrics, transactions, errors, spans, infrastructure data. "
+                "Examples: query_newrelic(resource_type='nrql', query=\"SELECT count(*) FROM Transaction WHERE appName = 'my-app' SINCE 1 hour ago\") "
+                "or query_newrelic(resource_type='nrql', query=\"SELECT average(cpuPercent) FROM SystemSample FACET hostname SINCE 30 minutes ago\") "
+                "or query_newrelic(resource_type='nrql', query=\"SELECT count(*) FROM Log WHERE level = 'ERROR' FACET service SINCE 1 hour ago\") "
+                "or query_newrelic(resource_type='issues') "
+                "or query_newrelic(resource_type='entities', query='production-api')"
+            ),
+            args_schema=QueryNewRelicArgs,
+        ))
+        logging.info(f"Added New Relic tool for user {user_id}")
+
+    # Add Sentry tool if connected
+    if is_sentry_connected(user_id):
+        context_wrapped_sentry = with_user_context(query_sentry)
+        notification_wrapped_sentry = with_completion_notification(context_wrapped_sentry)
+        final_sentry_func = wrap_func_with_capture(notification_wrapped_sentry, "query_sentry") if tool_capture else notification_wrapped_sentry
+
+        tools.append(StructuredTool.from_function(
+            func=final_sentry_func,
+            name="query_sentry",
+            description=(
+                "Query Sentry for error tracking data: issues, full event stacktraces, projects, or Discover-style event searches. "
+                "resource_type must be one of 'issues', 'issue_detail', 'issue_event', 'projects', 'events'. "
+                "For 'issues' and 'events', the query is a Sentry search expression (e.g. 'is:unresolved level:error environment:production'). "
+                "For 'issue_detail' and 'issue_event', the query MUST be the numeric Sentry issue id. "
+                "Examples: query_sentry(resource_type='issues', query='is:unresolved level:error', stats_period='24h') "
+                "or query_sentry(resource_type='issue_event', query='1234567890') for full stacktrace + breadcrumbs "
+                "or query_sentry(resource_type='projects') to list projects."
+            ),
+            args_schema=QuerySentryArgs,
+        ))
+        logging.info(f"Added Sentry tool for user {user_id}")
+
+    # Add GitLab tool if connected
+    if is_gitlab_connected(user_id):
+        context_wrapped_gl = with_forced_context(gitlab_tool)
+        context_wrapped_gl.__name__ = "gitlab"
+        notification_wrapped_gl = with_completion_notification(context_wrapped_gl)
+        final_gl_func = wrap_func_with_capture(notification_wrapped_gl, "gitlab") if tool_capture else notification_wrapped_gl
+
+        tools.append(StructuredTool.from_function(
+            func=final_gl_func,
+            name="gitlab",
+            description=(
+                "Interact with GitLab repositories. Actions: list_projects, deployment_check, "
+                "commits, diff, merge_requests, suggest_fix, apply_fix, commit_terraform, "
+                "create_branch, push_files, create_merge_request, delete_branch."
+            ),
+            args_schema=GitLabToolArgs,
+        ))
+        logging.info(f"Added GitLab tool for user {user_id}")
+
+    # --- OpsGenie / JSM Operations tool ---
+    if is_opsgenie_connected(user_id):
+        from routes.opsgenie.opsgenie_routes import _get_stored_opsgenie_credentials
+        _og_creds = _get_stored_opsgenie_credentials(user_id)
+        _og_is_jsm = _og_creds.get("auth_type") == "jsm_basic" if _og_creds else False
+        _og_label = "JSM Operations" if _og_is_jsm else "OpsGenie"
+        context_wrapped_og = with_user_context(query_opsgenie)
+        notification_wrapped_og = with_completion_notification(context_wrapped_og)
+        final_og_func = wrap_func_with_capture(notification_wrapped_og, "query_opsgenie") if tool_capture else notification_wrapped_og
+        tools.append(StructuredTool.from_function(
+            func=final_og_func,
+            name="query_opsgenie",
+            description=(
+                f"Query {_og_label} for alerts, incidents, services, on-call schedules, and teams. "
+                "Use resource_type to specify what to query: 'alerts', 'alert_details', "
+                "'incidents', 'incident_details', 'services', 'on_call', 'schedules', 'teams'. "
+                "For detail queries, provide the identifier parameter with the alert or incident ID."
+            ),
+            args_schema=QueryOpsGenieArgs,
+        ))
+        logging.info(f"Added {_og_label} tool for user {user_id}")
+
+    # Add Bitbucket tools if connected
+    try:
+        from .bitbucket import is_bitbucket_connected
+
+        if is_bitbucket_connected(user_id):
+            from .bitbucket import (
+                bitbucket_repos, BitbucketReposArgs,
+                bitbucket_branches, BitbucketBranchesArgs,
+                bitbucket_pull_requests, BitbucketPullRequestsArgs,
+                bitbucket_issues, BitbucketIssuesArgs,
+                bitbucket_pipelines, BitbucketPipelinesArgs,
+            )
+
+            _bb_tools = [
+                (bitbucket_repos, "bitbucket_repos", BitbucketReposArgs,
+                 "Manage Bitbucket repositories, files, and code. Actions: list_repos, get_repo, "
+                 "get_file_contents, create_or_update_file, delete_file, get_directory_tree, "
+                 "search_code, list_workspaces, get_workspace. Workspace and repo auto-resolve "
+                 "from saved selection if not specified."),
+                (bitbucket_branches, "bitbucket_branches", BitbucketBranchesArgs,
+                 "Manage Bitbucket branches and view commits/diffs. Actions: list_branches, create_branch, "
+                 "delete_branch, list_commits, get_commit, get_diff, compare."),
+                (bitbucket_pull_requests, "bitbucket_pull_requests", BitbucketPullRequestsArgs,
+                 "Manage Bitbucket pull requests. Actions: list_prs, get_pr, create_pr, update_pr, "
+                 "merge_pr, approve_pr, unapprove_pr, decline_pr, list_pr_comments, add_pr_comment, "
+                 "get_pr_diff, get_pr_activity."),
+                (bitbucket_issues, "bitbucket_issues", BitbucketIssuesArgs,
+                 "Manage Bitbucket issues. Actions: list_issues, get_issue, create_issue, "
+                 "update_issue, list_issue_comments, add_issue_comment."),
+                (bitbucket_pipelines, "bitbucket_pipelines", BitbucketPipelinesArgs,
+                 "Manage Bitbucket Pipelines CI/CD. Actions: list_pipelines, get_pipeline, "
+                 "trigger_pipeline, stop_pipeline, list_pipeline_steps, get_step_log, get_pipeline_step."),
+            ]
+            for _func, _name, _schema, _desc in _bb_tools:
+                _ctx = with_user_context(_func)
+                _notif = with_completion_notification(_ctx)
+                _final = wrap_func_with_capture(_notif, _name) if tool_capture else _notif
+                tools.append(StructuredTool.from_function(
+                    func=_final, name=_name, description=_desc, args_schema=_schema))
+            logging.info(f"Added {len(_bb_tools)} Bitbucket tools for user {user_id}")
+    except Exception as e:
+        logging.warning(f"Failed to add Bitbucket tools: {e}")
+
+    # Add Confluence tools if the user has a Confluence connection.
+    # confluence_runbook_parse was previously in the unconditional tool list,
+    # which caused the agent to call Confluence tools even when the user had
+    # no Confluence credentials, breaking RCAs that mention runbook URLs.
+    try:
+        from utils.auth.token_management import get_token_data
+        if get_token_data(user_id, "confluence"):
+            _confluence_tools = [
+                (confluence_search_similar, "confluence_search_similar", ConfluenceSearchSimilarArgs,
+                 "Search Confluence for pages related to an incident (postmortems, RCA docs). "
+                 "Pass keywords, optional service_name and error_message. Returns matching pages with excerpts."),
+                (confluence_search_runbooks, "confluence_search_runbooks", ConfluenceSearchRunbookArgs,
+                 "Search Confluence for runbooks / playbooks / SOPs for a given service. "
+                 "Pass service_name and optional operation (e.g. 'restart', 'failover')."),
+                (confluence_fetch_page, "confluence_fetch_page", ConfluenceFetchPageArgs,
+                 "Fetch a Confluence page by ID and return its content as markdown. "
+                 "Use after search to read full page details."),
+            ]
+            for _func, _name, _schema, _desc in _confluence_tools:
+                _ctx = with_user_context(_func)
+                _notif = with_completion_notification(_ctx)
+                _final = wrap_func_with_capture(_notif, _name) if tool_capture else _notif
+                tools.append(StructuredTool.from_function(
+                    func=_final,
+                    name=_name,
+                    description=_desc,
+                    args_schema=_schema,
+                ))
+            # Also register the runbook parser inside the gate so the agent
+            # only sees it when Confluence credentials exist.
+            _rp_ctx = with_user_context(confluence_runbook_parse)
+            _rp_notif = with_completion_notification(_rp_ctx)
+            _rp_final = wrap_func_with_capture(_rp_notif, "confluence_runbook_parse") if tool_capture else _rp_notif
+            tools.append(StructuredTool.from_function(
+                func=_rp_final,
+                name="confluence_runbook_parse",
+                description="Fetch and parse a Confluence runbook into markdown and steps for LLM use. Parameter: page_url (string, required).",
+                args_schema=ConfluenceRunbookArgs,
+            ))
+            logging.info(f"Added 4 Confluence tools for user {user_id}")
+    except Exception as e:
+        logging.warning(f"Failed to add Confluence search tools: {e}")
+
+    # Add Notion tools if connected
+    # Background RCA runs only get the tools they actually need — the full 38-tool
+    # surface wastes prompt tokens every turn when most are irrelevant to RCA.
+    _NOTION_RCA_TOOLS = {
+        "notion_search",
+        "notion_fetch",
+        "notion_query_database",
+        "notion_export_postmortem",
+        "notion_create_action_items",
+    }
+    try:
+        from .notion import NOTION_TOOL_SPECS, is_notion_connected
+        if is_notion_connected(user_id):
+            is_background = getattr(state_context, 'is_background', False) if state_context else False
+            specs = NOTION_TOOL_SPECS
+            if is_background:
+                specs = [s for s in specs if s[1] in _NOTION_RCA_TOOLS]
+            for _func, _name, _schema, _desc in specs:
+                _ctx = with_user_context(_func)
+                _notif = with_completion_notification(_ctx)
+                _final = wrap_func_with_capture(_notif, _name) if tool_capture else _notif
+                tools.append(StructuredTool.from_function(
+                    func=_final,
+                    name=_name,
+                    description=_desc,
+                    args_schema=_schema,
+                ))
+            logging.info(f"Added {len(specs)} Notion tools for user {user_id} (background={is_background})")
+    except Exception as e:
+        logging.warning(f"Failed to add Notion tools: {e}")
+
+    # Add Jira tools if enabled
+    try:
+        from utils.flags.feature_flags import is_jira_enabled
+        from .jira_tool import (
+            jira_search_issues, jira_get_issue, jira_add_comment,
+            jira_create_issue, jira_update_issue, jira_link_issues,
+            JiraSearchIssuesArgs, JiraGetIssueArgs, JiraAddCommentArgs,
+            JiraCreateIssueArgs, JiraUpdateIssueArgs, JiraLinkIssuesArgs,
+        )
+
+        if is_jira_enabled():
+            from utils.auth.token_management import get_token_data as _get_jira_creds
+            _jira_creds = _get_jira_creds(user_id, "jira")
+            if _jira_creds:
+                from utils.auth.stateless_auth import get_user_preference
+                _jira_mode = get_user_preference(user_id, "jira_mode", default="comment_only") or "comment_only"
+
+                _jira_tools = [
+                    (jira_search_issues, "jira_search_issues", JiraSearchIssuesArgs,
+                     "Search Jira issues using JQL. Returns matching issues with key, summary, status, assignee, labels."),
+                    (jira_get_issue, "jira_get_issue", JiraGetIssueArgs,
+                     "Get full details of a Jira issue by key (e.g. OPS-123). Returns description, status, comments."),
+                    (jira_add_comment, "jira_add_comment", JiraAddCommentArgs,
+                     "Add a comment to a Jira issue. Non-destructive operation."),
+                ]
+
+                if _jira_mode != "comment_only":
+                    _jira_tools.extend([
+                        (jira_create_issue, "jira_create_issue", JiraCreateIssueArgs,
+                         "Create a new Jira issue in a project. Requires project key, summary, and optional description."),
+                        (jira_update_issue, "jira_update_issue", JiraUpdateIssueArgs,
+                         "Update fields on an existing Jira issue."),
+                        (jira_link_issues, "jira_link_issues", JiraLinkIssuesArgs,
+                         "Create a link between two Jira issues (Relates, Blocks, Clones, etc.)."),
+                    ])
+
+                for _func, _name, _schema, _desc in _jira_tools:
+                    _ctx = with_user_context(_func)
+                    _notif = with_completion_notification(_ctx)
+                    _final = wrap_func_with_capture(_notif, _name) if tool_capture else _notif
+                    tools.append(StructuredTool.from_function(
+                        func=_final, name=_name, description=_desc, args_schema=_schema,
+                    ))
+                logging.info(f"Added {len(_jira_tools)} Jira tools for user {user_id} (mode={_jira_mode})")
+    except Exception as e:
+        logging.warning(f"Failed to add Jira tools: {e}")
+
+    # Add SharePoint search tools if enabled
+    try:
+        from utils.flags.feature_flags import is_sharepoint_enabled
+        from utils.secrets.secret_ref_utils import has_user_credentials
+
+        if is_sharepoint_enabled() and has_user_credentials(user_id, "sharepoint"):
+            _sharepoint_tools = [
+                (sharepoint_search, "sharepoint_search", SharePointSearchArgs,
+                 "Search SharePoint for pages, documents, and list items matching a query. "
+                 "Pass a search query and optional site_id to restrict to a specific site. Returns matching items with excerpts."),
+                (sharepoint_fetch_page, "sharepoint_fetch_page", SharePointFetchPageArgs,
+                 "Fetch a SharePoint page by site ID and page ID and return its content as markdown. "
+                 "Use after search to read full page details."),
+                (sharepoint_fetch_document, "sharepoint_fetch_document", SharePointFetchDocumentArgs,
+                 "Fetch a SharePoint document by drive ID and item ID and return extracted text content. "
+                 "Use for Word docs, PDFs, and other documents stored in SharePoint document libraries."),
+                (sharepoint_create_page, "sharepoint_create_page", SharePointCreatePageArgs,
+                 "Create a new SharePoint page with the given title and HTML/markdown content. "
+                 "Use to publish incident reports, postmortems, or runbooks to SharePoint."),
+            ]
+            for _func, _name, _schema, _desc in _sharepoint_tools:
+                _ctx = with_user_context(_func)
+                _notif = with_completion_notification(_ctx)
+                _final = wrap_func_with_capture(_notif, _name) if tool_capture else _notif
+                tools.append(StructuredTool.from_function(
+                    func=_final,
+                    name=_name,
+                    description=_desc,
+                    args_schema=_schema,
+                ))
+            logging.info(f"Added 4 SharePoint tools for user {user_id}")
+    except Exception as e:
+        logging.warning(f"Failed to add SharePoint tools: {e}")
+
+    # Add Coroot observability tools if connected
+    try:
+        if is_coroot_connected(user_id):
+            _coroot_tools = [
+                (coroot_get_incidents, "coroot_get_incidents", CorootGetIncidentsArgs,
+                 "List recent incidents from Coroot (eBPF-powered observability) with RCA summaries, severity, "
+                 "root cause, and fix suggestions. Use this first when investigating production issues."),
+                (coroot_get_incident_detail, "coroot_get_incident_detail", CorootGetIncidentDetailArgs,
+                 "Get full detail for a specific Coroot incident including SLO data, RCA analysis, and propagation map."),
+                (coroot_get_applications, "coroot_get_applications", CorootGetApplicationsArgs,
+                 "List all applications with health status from eBPF kernel-level instrumentation: SLO, CPU throttling, "
+                 "memory OOM kills, TCP connection failures, network retransmissions, HTTP errors, latency, DNS issues."),
+                (coroot_get_app_detail, "coroot_get_app_detail", CorootGetAppDetailArgs,
+                 "Get full audit reports for one application (22 report types, 35+ health checks from eBPF). "
+                 "Detects kernel-level issues invisible to app logs: OOM kills, TCP failures, disk I/O saturation, "
+                 "CPU throttling, DNS errors, network packet loss, DB connection pool exhaustion."),
+                (coroot_get_app_logs, "coroot_get_app_logs", CorootGetAppLogsArgs,
+                 "Fetch logs for a SINGLE application (requires app_id). Use this when you already know which app to "
+                 "investigate. Filter by severity (Error/Warning/Info) and message content. "
+                 "Returns timestamps, messages, attributes, and trace IDs for correlation."),
+                (coroot_get_traces, "coroot_get_traces", CorootGetTracesArgs,
+                 "Search distributed traces across all applications or look up a specific trace by ID. "
+                 "Filter by service name and error status. Shows full span trees with timing."),
+                (coroot_get_service_map, "coroot_get_service_map", CorootGetServiceMapArgs,
+                 "Get the service dependency map auto-discovered via eBPF TCP connection tracking. Shows all "
+                 "applications, upstream/downstream connections, request rates, latency, and connection health."),
+                (coroot_query_metrics, "coroot_query_metrics", CorootQueryMetricsArgs,
+                 "Execute PromQL queries against Coroot's eBPF-collected metrics. All metrics are gathered at the "
+                 "kernel level without exporters: CPU, memory, TCP connections, retransmissions, network RTT, "
+                 "HTTP requests, DNS, disk I/O, DB query latency. "
+                 "Example: rate(container_net_tcp_failed_connects_total[5m])"),
+                (coroot_get_deployments, "coroot_get_deployments", CorootGetDeploymentsArgs,
+                 "List recent deployments to correlate with incidents. Shows deployment status and age."),
+                (coroot_get_nodes, "coroot_get_nodes", CorootGetNodesArgs,
+                 "List all infrastructure nodes with kernel-level CPU, memory, disk I/O, and network health."),
+                (coroot_get_overview_logs, "coroot_get_overview_logs", CorootGetOverviewLogsArgs,
+                 "Search logs cluster-wide across ALL applications (no app_id needed). Use this when you don't yet know "
+                 "which app is failing. Set kubernetes_only=true to get K8s events (OOMKilled, Evicted, CrashLoopBackOff, "
+                 "FailedScheduling). Use coroot_get_app_logs instead when you already know the target app."),
+                (coroot_get_node_detail, "coroot_get_node_detail", CorootGetNodeDetailArgs,
+                 "Get full audit report for a specific node (CPU breakdown, memory breakdown, disk per-mount, "
+                 "network per-interface, GPU). Use after coroot_get_nodes shows a WARNING/CRITICAL node."),
+                (coroot_get_costs, "coroot_get_costs", CorootGetCostsArgs,
+                 "Get cost breakdown per node and per application, plus right-sizing recommendations. "
+                 "Cost spikes correlate with autoscaling issues, memory leaks (OOMing pods), retry storms. "
+                 "Shows current vs recommended CPU/memory allocations."),
+                (coroot_get_risks, "coroot_get_risks", CorootGetRisksArgs,
+                 "Get security and availability risks: single-instance apps, single-AZ deployments, spot-only "
+                 "workloads, exposed database ports. Explains why services are vulnerable to outages."),
+            ]
+            for _func, _name, _schema, _desc in _coroot_tools:
+                _ctx = with_user_context(_func)
+                _notif = with_completion_notification(_ctx)
+                _final = wrap_func_with_capture(_notif, _name) if tool_capture else _notif
+                tools.append(StructuredTool.from_function(
+                    func=_final,
+                    name=_name,
+                    description=_desc,
+                    args_schema=_schema,
+                ))
+            logging.info(f"Added {len(_coroot_tools)} Coroot observability tools for user {user_id}")
+        else:
+            logging.debug(f"Coroot tools not added - user {user_id} not connected to Coroot")
+    except Exception as e:
+        logging.warning(f"Failed to add Coroot observability tools (treating as not connected): {e}")
+
+    # Add ThousandEyes network intelligence tools if connected
+    try:
+        if is_thousandeyes_connected(user_id):
+            _te_tools = [
+                (thousandeyes_list_tests, "thousandeyes_list_tests", ThousandEyesListTestsArgs,
+                 "List all configured ThousandEyes tests (network, HTTP, DNS, BGP, page load, etc.). "
+                 "Optionally filter by test_type. Use this first to discover available tests."),
+                (thousandeyes_get_test_detail, "thousandeyes_get_test_detail", ThousandEyesGetTestDetailArgs,
+                 "Get full configuration details for a single ThousandEyes test including server, interval, "
+                 "protocol, alert rules, and agents assigned. Use after list_tests to drill into a specific test."),
+                (thousandeyes_get_test_results, "thousandeyes_get_test_results", ThousandEyesGetTestResultsArgs,
+                 "Get results for a specific ThousandEyes test. Supports result_type: 'network' (latency, loss, jitter), "
+                 "'http' (response time, availability), 'path-vis' (hop-by-hop trace), 'dns' (resolution), "
+                 "'bgp' (routes), 'page-load' (full waterfall), 'web-transactions' (scripted browser), "
+                 "'ftp', 'api', 'sip' (VoIP), 'voice' (MOS), 'dns-trace', 'dnssec'. Requires a test_id."),
+                (thousandeyes_get_alerts, "thousandeyes_get_alerts", ThousandEyesGetAlertsArgs,
+                 "Get active or recent ThousandEyes alerts. Filter by state ('active'/'cleared') "
+                 "and severity ('major'/'minor'/'info'). Shows alert rules, affected agents, and violation counts."),
+                (thousandeyes_get_alert_rules, "thousandeyes_get_alert_rules", ThousandEyesGetAlertRulesArgs,
+                 "List all ThousandEyes alert rule definitions. Shows rule expressions, thresholds, severity, "
+                 "and which tests each rule applies to. Use to understand why specific alerts fired."),
+                (thousandeyes_get_agents, "thousandeyes_get_agents", ThousandEyesGetAgentsArgs,
+                 "List ThousandEyes cloud and enterprise monitoring agents. Filter by agent_type ('cloud' or 'enterprise'). "
+                 "Shows agent location, state, and IP addresses."),
+                (thousandeyes_get_endpoint_agents, "thousandeyes_get_endpoint_agents", ThousandEyesGetEndpointAgentsArgs,
+                 "List ThousandEyes endpoint agents installed on employee devices (laptops/desktops). "
+                 "Shows device name, OS, platform, location, public IP, and VPN status."),
+                (thousandeyes_get_internet_insights, "thousandeyes_get_internet_insights", ThousandEyesGetInternetInsightsArgs,
+                 "Get Internet Insights outage data from ThousandEyes. Set outage_type to 'network' for ISP/transit "
+                 "outages or 'application' for SaaS/CDN outages. Detects macro-scale internet issues affecting users."),
+                (thousandeyes_get_dashboards, "thousandeyes_get_dashboards", ThousandEyesGetDashboardsArgs,
+                 "List ThousandEyes dashboards, or get a specific dashboard with its widgets by providing dashboard_id. "
+                 "Use to discover monitoring dashboards and their widget layout."),
+                (thousandeyes_get_dashboard_widget, "thousandeyes_get_dashboard_widget", ThousandEyesGetDashboardWidgetArgs,
+                 "Get data for a specific widget within a ThousandEyes dashboard. Requires dashboard_id and widget_id "
+                 "(get these from thousandeyes_get_dashboards). Optionally set a time window."),
+                (thousandeyes_get_bgp_monitors, "thousandeyes_get_bgp_monitors", ThousandEyesGetBGPMonitorsArgs,
+                 "List ThousandEyes BGP monitoring points. Shows monitor name, type, IP, network, and country. "
+                 "Use alongside BGP test results for routing analysis."),
+            ]
+            for _func, _name, _schema, _desc in _te_tools:
+                _ctx = with_user_context(_func)
+                _notif = with_completion_notification(_ctx)
+                _final = wrap_func_with_capture(_notif, _name) if tool_capture else _notif
+                tools.append(StructuredTool.from_function(
+                    func=_final,
+                    name=_name,
+                    description=_desc,
+                    args_schema=_schema,
+                ))
+            logging.info(f"Added {len(_te_tools)} ThousandEyes tools for user {user_id}")
+        else:
+            logging.debug(f"ThousandEyes tools not added - user {user_id} not connected to ThousandEyes")
+    except Exception as e:
+        logging.warning(f"Failed to add ThousandEyes tools (treating as not connected): {e}")
+
+    # Add Cloudflare tools if connected
+    try:
+        if is_cloudflare_connected(user_id):
+            _cf_tools = [
+                (query_cloudflare, "query_cloudflare", CloudflareQueryArgs,
+                 "Query Cloudflare for diagnostic data. Set resource_type to one of: "
+                 "'dns_records' (DNS records for a zone), "
+                 "'analytics' (traffic, threats, status codes, bandwidth, content types, HTTP versions, "
+                 "SSL protocols, IP classification for a zone — supports time-series via limit and custom windows via since/until), "
+                 "'firewall_events' (recent WAF/security events), 'firewall_rules' (active rules), "
+                 "'rate_limits' (rate limiting rules — check if traffic is being throttled), "
+                 "'workers' (list Workers scripts), 'load_balancers' (LBs for a zone), "
+                 "'ssl' (TLS mode and cert status), 'healthchecks' (configured health monitors), "
+                 "'zone_settings' (all zone settings: security level, caching, dev mode, WAF, TLS version), "
+                 "'page_rules' (URL-based redirects, forwarding, cache overrides). "
+                 "Use cloudflare_list_zones() first to discover zone IDs, "
+                 "then pass zone_id for zone-specific queries."),
+                (cloudflare_list_zones, "cloudflare_list_zones", CloudflareListZonesArgs,
+                 "Quick helper to list all Cloudflare zones with their IDs, names, and status. "
+                 "Use this first to discover zone IDs before querying zone-specific data."),
+                (cloudflare_action, "cloudflare_action", CloudflareActionArgs,
+                 "REMEDIATION: Execute a Cloudflare write action. action_type values: "
+                 "'purge_cache' (clear cached content; pass 'files' for targeted purge or omit for full), "
+                 "'security_level' (set 'value' to 'under_attack','high','medium','low','essentially_off'), "
+                 "'development_mode' (set 'value' to 'on' or 'off' — bypasses cache), "
+                 "'dns_update' (update a DNS record; requires 'record_id' + at least one of 'content','proxied','ttl'), "
+                 "'toggle_firewall_rule' (requires 'rule_id' and 'paused' boolean). "
+                 "All actions require zone_id. Use query_cloudflare to find record/rule IDs first."),
+            ]
+            for _func, _name, _schema, _desc in _cf_tools:
+                _ctx = with_user_context(_func)
+                _notif = with_completion_notification(_ctx)
+                _final = wrap_func_with_capture(_notif, _name) if tool_capture else _notif
+                tools.append(StructuredTool.from_function(
+                    func=_final,
+                    name=_name,
+                    description=_desc,
+                    args_schema=_schema,
+                ))
+            logging.info(f"Added {len(_cf_tools)} Cloudflare tools for user {user_id}")
+        else:
+            logging.debug(f"Cloudflare tools not added - user {user_id} not connected to Cloudflare")
+    except Exception as e:
+        logging.warning(f"Failed to add Cloudflare tools (treating as not connected): {e}")
+
+    # Add Fly.io metrics tool if connected
+    try:
+        if is_flyio_connected(user_id):
+            _ctx = with_user_context(query_flyio_metrics)
+            _notif = with_completion_notification(_ctx)
+            _final = wrap_func_with_capture(_notif, "query_flyio_metrics") if tool_capture else _notif
+            tools.append(StructuredTool.from_function(
+                func=_final,
+                name="query_flyio_metrics",
+                description=(
+                    "Query Fly.io Prometheus metrics. Use PromQL expressions. "
+                    "Available metrics: fly_instance_up (health), fly_instance_cpu (CPU), "
+                    "fly_instance_memory_resident (memory RSS), fly_instance_net_recv_bytes / "
+                    "fly_instance_net_sent_bytes (network), fly_edge_http_responses_count (HTTP by status), "
+                    "fly_edge_http_response_time_seconds_bucket (latency), fly_app_concurrency (connections). "
+                    "Labels: app, region, host, instance. Example: fly_instance_up{app=\"myapp\"}"
+                ),
+                args_schema=FlyioMetricsQueryArgs,
+            ))
+            logging.info(f"Added Fly.io metrics tool for user {user_id}")
+        else:
+            logging.debug(f"Fly.io tools not added - user {user_id} not connected to Fly.io")
+    except Exception as e:
+        logging.warning(f"Failed to add Fly.io tools (treating as not connected): {e}")
+
+    # Add alert payload drill-down tool for RCA sessions with an incident
+    incident_id = getattr(state_context, 'incident_id', None) if state_context else None
+    if incident_id and is_background:
+        try:
+            from .alert_payload_tool import get_alert_field, GetAlertFieldArgs, GET_ALERT_FIELD_DESCRIPTION
+            _ctx = with_forced_context(get_alert_field)
+            _notif = with_completion_notification(_ctx)
+            _final = wrap_func_with_capture(_notif, "get_alert_field") if tool_capture else _notif
+            tools.append(StructuredTool.from_function(
+                func=_final,
+                name="get_alert_field",
+                description=GET_ALERT_FIELD_DESCRIPTION,
+                args_schema=GetAlertFieldArgs,
+            ))
+            logging.info(f"Added get_alert_field tool for incident {incident_id}")
+        except Exception as e:
+            logging.warning(f"Failed to add get_alert_field tool: {e}")
+
+    logging.info(f"Created {len(tools)} Aurora native tools")
+    
+    # Add real MCP tools if available
+    try:
+        logging.info(f"Fetching MCP tools for user {user_id}")
+        try:
+            real_mcp_tools = run_async_in_thread(get_real_mcp_tools_for_user(user_id), timeout=90)
+        except Exception as e:
+            logging.warning(f" MCP tool retrieval failed: {str(e)}")
+            real_mcp_tools = []
+        
+        if real_mcp_tools:
+            mcp_tools = create_mcp_langchain_tools(
+                real_mcp_tools, 
+                tool_capture=tool_capture,
+                send_tool_start=send_tool_start,
+                send_tool_completion=send_tool_completion,
+                send_tool_error=send_tool_error,
+                run_async_in_thread=run_async_in_thread
+            )
+            tools.extend(mcp_tools)
+            logging.info(f"Added {len(mcp_tools)} MCP tools for user {user_id}")
+        else:
+            logging.warning(f"No MCP tools returned for user {user_id} - this may indicate a timeout or error")
+                    
+    except Exception as e:
+        logging.error(f"Error adding real MCP tools: {str(e)}")
+        import traceback
+        logging.error(f"Traceback: {traceback.format_exc()}")
+        # Continue with native tools even if MCP fails
+    
+    # Add web_search tool with explicit args_schema so LLM sees full parameter schema
+    # Apply context and notification wrappers similar to other tools
+    context_wrapped_ws = with_user_context(web_search)
+    notification_wrapped_ws = with_completion_notification(context_wrapped_ws)
+    if tool_capture:
+        final_ws_func = wrap_func_with_capture(notification_wrapped_ws, "web_search")
+    else:
+        final_ws_func = notification_wrapped_ws
+
+    tools.append(StructuredTool.from_function(
+        func=final_ws_func,
+        name="web_search",
+        description=(
+            "Search the web for up-to-date cloud provider documentation, troubleshooting guides, "
+            "breaking changes and best practices. Use when you need information that may have "
+            "changed after the model's training cutoff or when you require verified external "
+            "sources."
+        ),
+        args_schema=WebSearchArgs,
+    ))
+    
+    tools = ModeAccessController.filter_tools(mode, tools)
+    
+    # Deduplicate tools by name to prevent "Tool names must be unique" errors with Claude
+    seen_tool_names = set()
+    deduplicated_tools = []
+    for tool in tools:
+        tool_name = getattr(tool, 'name', None)
+        if tool_name and tool_name not in seen_tool_names:
+            deduplicated_tools.append(tool)
+            seen_tool_names.add(tool_name)
+        elif tool_name:
+            logging.warning(f"Skipping duplicate tool: {tool_name}")
+        else:
+            deduplicated_tools.append(tool)
+    
+    if len(tools) != len(deduplicated_tools):
+        logging.info(f"Deduplicated {len(tools) - len(deduplicated_tools)} duplicate tools")
+    tools = deduplicated_tools
+    
+    logging.info(f"Total tools available: {len(tools)}")
+    
+    # Cache the fully processed LangChain tools
+    _langchain_tools_cache[cache_key] = tools
+    _langchain_tools_cache_expiry[cache_key] = time.time() + LANGCHAIN_TOOLS_CACHE_DURATION
+    logging.info(
+        f"Cached {len(tools)} fully processed LangChain tools for user {user_id} (key: {cache_key})"
+    )
+    
+    return tools 
+
+# MCP cleanup and status logging is handled in mcp_tools.py

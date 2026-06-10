@@ -1,0 +1,33 @@
+
+> swarnalatha-frontend@0.1.0 dev:node
+> next dev
+
+   next-swc build: wasm build @next/swc-wasm-nodejs
+   next-swc build: wasm build @next/swc-wasm-nodejs
+   ▲ Next.js 15.5.15
+   - Local:        http://localhost:3000
+   - Network:      http://192.168.1.8:3000
+
+ ✓ Starting...
+ ✓ Compiled /instrumentation in 349ms (21 modules)
+ ✓ Ready in 6.4s
+ ○ Compiling /middleware ...
+ ✓ Compiled /middleware in 1639ms (247 modules)
+ ○ Compiling /sign-in ...
+ ✓ Compiled /sign-in in 15.8s (1522 modules)
+ GET /sign-in?callbackUrl=%2Fdashboard 200 in 17568ms
+ ○ Compiling /_not-found ...
+ ✓ Compiled /_not-found in 5.6s (1513 modules)
+ GET /env-config.js 404 in 4387ms
+ ✓ Compiled /favicon.ico in 388ms (855 modules)
+ GET /favicon.ico 200 in 794ms
+ ○ Compiling /sign-up ...
+ ✓ Compiled /sign-up in 513ms (1537 modules)
+ GET /sign-up 200 in 1093ms
+ GET /env-config.js 404 in 281ms
+ GET /sign-up?org-name=vasu&name=vasu&email=vasu%40gmail.com&password=vasuvasu&confirm-password=vasuvasu 200 in 1285ms
+ GET /env-config.js 404 in 67ms
+ GET /sign-in 200 in 191ms
+ GET /env-config.js 404 in 66ms
+ GET /sign-in?email=vasu%40gmail.com&password=vasuvasu 200 in 177ms
+ GET /env-config.js 404 in 325ms
